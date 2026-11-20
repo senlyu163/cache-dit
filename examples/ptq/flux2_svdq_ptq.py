@@ -41,7 +41,7 @@ DEFAULT_SVDQ_KWARGS = {
 }
 _CALIBRATE_PRECISION_CHOICES = ("low", "medium", "high")
 _SVDQ_PRECISION_CHOICES = ("int4", "nvfp4")
-_SVDQ_RUNTIME_KERNEL_CHOICES = ("native", "cute")
+_SVDQ_RUNTIME_KERNEL_CHOICES = ("native", "cute", "tilelang")
 
 
 @dataclass(frozen=True)

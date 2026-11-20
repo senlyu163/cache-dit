@@ -57,13 +57,17 @@ class SVDQW4A4Linear(nn.Module):
       pack derived from this checkpoint; bare `flashinfer` resolves to
       `flashinfer+cutlass-sm120`. They are comparison runtimes (one extra `e4m3`
       scale re-encode, so they are not numerically equivalent to `native`/`cute`)
-      and never a default.
+      and never a default. `tilelang` selects the TileLang tcgen05
+      kernels for SM100-family GPUs such as Jetson Thor (NVFP4 and INT4; a fused
+      activation producer plus a fused W4A4 + LoRA-up + bias GEMM, see
+      `cache_dit.kernels._tilelang`). The old `v1`/`v2` selectors are deprecated.
     :param lora_layout: Layout of the LoRA-down term produced by the
       activation quantizer and consumed by the GEMM. With `runtime_kernel="cute"`,
       `None` defaults to `row_major`, the row-major BF16 `D` emitted by the CuTe
-      producer. Other runtimes default to the packed FP32 MMA-fragment `D`.
-      Explicit `native` preserves the fragment-D contract with either runtime;
-      explicit `row_major` requires `runtime_kernel="cute"`.
+      producer. `tilelang` also uses row-major `D`; other runtimes default to
+      packed FP32 MMA-fragment `D`. Explicit `native` preserves the fragment-D
+      contract with `native` and `cute`;
+      explicit `row_major` requires `runtime_kernel="cute"` or `"tilelang"`.
     :param torch_dtype: Floating-point dtype used for scales, smoothing
       factors, bias, and low-rank tensors.
     :param device: Device where the packed parameters are allocated. Defaults
@@ -101,15 +105,24 @@ class SVDQW4A4Linear(nn.Module):
     if is_flashinfer and (rank == 0 or rank % _FLASHINFER_LORA_RANK_GRANULARITY != 0):
       raise ValueError(f"runtime_kernel={resolved_runtime_kernel!r} requires rank > 0 and a "
                        f"multiple of {_FLASHINFER_LORA_RANK_GRANULARITY}; got rank={rank}.")
+    if (resolved_runtime_kernel == "tilelang" and precision == "nvfp4"
+        and torch_dtype != torch.bfloat16):
+      raise ValueError("runtime_kernel='tilelang' NVFP4 requires torch_dtype=torch.bfloat16.")
     if lora_layout is not None and lora_layout not in {"native", "row_major"}:
       raise ValueError("lora_layout must be 'native', 'row_major', or None; "
                        f"got {lora_layout!r}.")
     resolved_lora_layout = lora_layout
+    if resolved_runtime_kernel == "tilelang":
+      # The TileLang producer always emits a row-major 16-bit D (padded to 64 ranks).
+      if resolved_lora_layout not in (None, "row_major"):
+        raise ValueError("runtime_kernel='tilelang' uses its own row-major LoRA-down D; "
+                         f"lora_layout must be None or 'row_major', got {lora_layout!r}.")
+      resolved_lora_layout = "row_major"
     if resolved_lora_layout is None:
       resolved_lora_layout = "row_major" if resolved_runtime_kernel == "cute" else "native"
-    if resolved_lora_layout == "row_major" and resolved_runtime_kernel != "cute":
-      raise ValueError("lora_layout='row_major' is only supported with runtime_kernel='cute'; "
-                       "it selects the CuTe producer's row-major BF16 D.")
+    if resolved_lora_layout == "row_major" and resolved_runtime_kernel not in ("cute", "tilelang"):
+      raise ValueError("lora_layout='row_major' is only supported with runtime_kernel='cute' "
+                       "or 'tilelang'; it selects a row-major D.")
 
     if precision == "nvfp4":
       self.group_size = 16
@@ -141,6 +154,7 @@ class SVDQW4A4Linear(nn.Module):
     self._fi_proj_down = None
     self._fi_bias = None
     self._fi_pre_quant_scale = None
+    self._tilelang_pack = None
 
     padded_in = ((in_features + 127) // 128) * 128
     padded_out = ((out_features + 127) // 128) * 128
@@ -309,6 +323,12 @@ class SVDQW4A4Linear(nn.Module):
       raise RuntimeError(
         "runtime_kernel='flashinfer' runs the whole quantize + LoRA-down + GEMM chain inside "
         "FlashInfer's `svdquant_linear`; call `forward` instead of `quantize`/`forward_quant`.")
+    if self.runtime_kernel == "tilelang":
+      # One pass over x: smoothing + 4-bit quantization + tcgen05 LoRA-down. No 256-row padding:
+      # the TileLang kernels handle any M (TMA zero-fills / clips tails).
+      from ...kernels._tilelang.svdq import svdq_quantize_w4a4_tilelang
+
+      return svdq_quantize_w4a4_tilelang(x, self._get_tilelang_pack())
 
     if self.lora_layout == "row_major":
       # The CuTe row-major producer consumes the converted pack (`_cute_proj_down` in row-major
@@ -352,10 +372,13 @@ class SVDQW4A4Linear(nn.Module):
     # once per load, and never on the forward path.
     self._cute_pack_ready = False
     self._flashinfer_pack_ready = False
+    self._tilelang_pack = None
     if self.runtime_kernel == "cute":
       self._prepare_cute_pack()
     elif self.runtime_kernel.startswith("flashinfer"):
       self._prepare_flashinfer_pack()
+    elif self.runtime_kernel == "tilelang" and self.qweight.is_cuda:
+      self._prepare_tilelang_pack()
 
   def _apply(self, fn, *args, **kwargs):
     """Rebuild the cached packs across device or dtype conversions.
@@ -368,12 +391,46 @@ class SVDQW4A4Linear(nn.Module):
     rebuild_flashinfer = self._flashinfer_pack_ready
     self._cute_pack_ready = False
     self._flashinfer_pack_ready = False
+    rebuild_tilelang = self._tilelang_pack is not None
+    self._tilelang_pack = None
     module = super()._apply(fn, *args, **kwargs)
     if rebuild_cute and self.runtime_kernel == "cute":
       self._prepare_cute_pack()
     elif rebuild_flashinfer and self.runtime_kernel.startswith("flashinfer"):
       self._prepare_flashinfer_pack()
+    elif rebuild_tilelang and self.runtime_kernel == "tilelang" and self.qweight.is_cuda:
+      self._prepare_tilelang_pack()
     return module
+
+  def _prepare_tilelang_pack(self) -> None:
+    """Cache the TileLang weight pack (one-time, load time; never on the forward path).
+
+    NVFP4 reuses the CuTe weight-side conversion (row-major E2M1 codes + CUTLASS 128x4 SF atoms)
+    and folds ``1 / (wtscale * wcscales)`` into the LoRA-up factor so the LoRA term accumulates in
+    the GEMM's FP32 TMEM tile; INT4 unpacks the native pack into row-major nibbles plus group-major
+    scales. The cache is private implementation data, not part of the state dict.
+    """
+    from ...kernels._tilelang import svdq as tl_svdq
+
+    rank = self.rank
+    if self.precision == "nvfp4":
+      self._tilelang_pack = tl_svdq.prepare_nvfp4_pack_from_native(
+        self.qweight, self.wscales, self.proj_up, self.proj_down, self.bias, self.wcscales,
+        self.smooth_factor, alpha=self.wtscale)
+    else:
+      self._tilelang_pack = tl_svdq.prepare_int4_pack_from_native(self.qweight,
+                                                                  self.wscales,
+                                                                  self.proj_up,
+                                                                  self.proj_down,
+                                                                  self.bias,
+                                                                  self.smooth_factor,
+                                                                  act_unsigned=self.act_unsigned)
+    assert self._tilelang_pack.rank == rank
+
+  def _get_tilelang_pack(self):
+    if self._tilelang_pack is None:
+      self._prepare_tilelang_pack()
+    return self._tilelang_pack
 
   def _prepare_cute_pack(self) -> None:
     """Cache CuTe runtime tensors without mutating the native checkpoint parameters.
@@ -510,6 +567,17 @@ class SVDQW4A4Linear(nn.Module):
       raise RuntimeError(
         "runtime_kernel='flashinfer' runs the whole quantize + LoRA-down + GEMM chain inside "
         "FlashInfer's `svdquant_linear`; call `forward` instead of `quantize`/`forward_quant`.")
+    if self.runtime_kernel == "tilelang":
+      from ...kernels._tilelang.svdq import svdq_gemm_w4a4_tilelang
+
+      direct = output if (output is not None and output.is_contiguous()
+                          and output.dtype == self._get_tilelang_pack().dtype) else None
+      result = svdq_gemm_w4a4_tilelang(quantized_x, ascales, lora_act, self._get_tilelang_pack(),
+                                       out=direct)
+      if output is not None and direct is None:
+        output.copy_(result)
+        return output
+      return result
 
     if self.runtime_kernel == "cute":
       if not self._cute_pack_ready:

@@ -38,7 +38,7 @@ class QuantizeBackend(Enum):
       it because SVDQuant/native FP8/native NVFP4 require the ``_C_ops`` CUDA
       extension while MXFP4 only needs the MX dtypes from PyTorch.
     :param svdq_kwargs: Raw SVDQuant kwargs; ``runtime_kernel`` selects a
-      self-contained runtime (FlashInfer / cute) that does not need ``_C_ops``.
+      self-contained runtime (FlashInfer / cute / TileLang) that does not need ``_C_ops``.
     :returns: Whether the config can be quantized on this host.
     """
     if backend == cls.AUTO:
@@ -60,7 +60,7 @@ class QuantizeBackend(Enum):
         except ImportError:
           return False
       runtime = str((svdq_kwargs or {}).get("runtime_kernel") or "").lower()
-      if runtime.startswith("flashinfer") or runtime == "cute":
+      if runtime.startswith("flashinfer") or runtime in ("cute", "tilelang"):
         # These SVDQuant runtimes ship their own kernels and never import the
         # unified `_C_ops` extension; their dependencies are validated when the
         # runtime is built, so do not gate them on the native extension here.

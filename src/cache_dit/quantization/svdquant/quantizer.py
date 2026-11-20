@@ -69,9 +69,9 @@ def _validate_svdq_lora_layout(runtime_kernel: str | None, lora_layout: str | No
   if lora_layout is not None and lora_layout not in {"native", "row_major"}:
     raise ValueError("lora_layout must be 'native', 'row_major', or None; "
                      f"got {lora_layout!r}.")
-  if lora_layout == "row_major" and runtime_kernel != "cute":
-    raise ValueError("lora_layout='row_major' is only supported with runtime_kernel='cute'; "
-                     "it selects the CuTe producer's row-major BF16 D.")
+  if lora_layout == "row_major" and runtime_kernel not in ("cute", "tilelang"):
+    raise ValueError("lora_layout='row_major' is only supported with runtime_kernel='cute' "
+                     "or 'tilelang'; it selects a row-major D.")
 
 
 def _resolve_svdq_quant_mode(quant_type: str | None) -> str:
@@ -1289,7 +1289,7 @@ def _quantize_from_activation_span(
   :param runtime_kernel: Packed runtime GEMM implementation to bind into the
     instantiated `SVDQW4A4Linear` module.
   :param lora_layout: LoRA-down layout to bind into the instantiated
-    `SVDQW4A4Linear` module; `row_major` requires `runtime_kernel="cute"`.
+    `SVDQW4A4Linear` module; `row_major` requires `runtime_kernel="cute"` or `"tilelang"`.
   :returns: Either a ready-to-load SVDQ module state dict or an instantiated
     `SVDQW4A4Linear`.
   """

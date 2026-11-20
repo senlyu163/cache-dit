@@ -90,6 +90,7 @@ nav:
     - pre-commit: developer_guide/PRE_COMMIT.md
     - Support New Model: developer_guide/SUPPORT_NEW_MODEL.md
     - Agentic Workflows: developer_guide/AGENTS.md
+    - SVDQ TileLang Kernels (Thor): developer_guide/SVDQ_TILELANG_THOR.md
   - Quick Examples: EXAMPLES.md
   - Community Integration: COMMUNITY.md
   - FAQ: FAQ.md

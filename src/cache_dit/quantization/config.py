@@ -11,7 +11,7 @@ logger = init_logger(__name__)
 
 _SVDQ_QUANT_TYPE_PATTERN = re.compile(r"^(svdq_(?:int4|nvfp4))_r(\d+)(_dq)?$")
 _SVDQ_CALIBRATE_PRECISIONS = ("low", "medium", "high")
-_SVDQ_RUNTIME_KERNELS = ("native", "cute", "flashinfer", "flashinfer+cute-dsl",
+_SVDQ_RUNTIME_KERNELS = ("native", "cute", "tilelang", "flashinfer", "flashinfer+cute-dsl",
                          "flashinfer+cutlass-sm120")
 _SVDQ_QUANTIZE_DEVICES = ("auto", "cpu", "cuda")
 _SVDQ_SMOOTH_STRATEGIES = ("activation", "identity", "weight", "weight_inv", "few_shot")
@@ -37,6 +37,7 @@ _SVDQ_KWARGS_DEFAULTS: dict[str, Any] = {
   # - None: automatic selection; INT4 and NVFP4 both use the native runtime.
   # - native: native INT4 or NVFP4 implementation.
   # - cute: SM120 CuTe NVFP4 path with fused BF16 LoRA-up; invalid for INT4.
+  # - tilelang: SM100-family (e.g. Jetson Thor) TileLang tcgen05 kernels, NVFP4 and INT4.
   # - flashinfer: FlashInfer's own NVFP4 SVDQuant chain on a pack derived from this
   #   checkpoint. Comparison runtime only: folding the per-channel subscale into one
   #   FP8 block scale costs an extra e4m3 re-encode, so it is not bit-equivalent to
@@ -647,11 +648,16 @@ class QuantizeConfig:
             f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported with "
             "svdq_kwargs['layerwise_offload'] = True; the derived FlashInfer pack cannot follow "
             "the offload mirror.")
+      if (self.svdq_kwargs["runtime_kernel"] == "tilelang" and self.svdq_kwargs["fused_mlp"]):
+        raise ValueError(
+          "svdq_kwargs['fused_mlp'] = True is not supported with "
+          "svdq_kwargs['runtime_kernel'] = 'tilelang' yet; the fused MLP passes use the native "
+          "kernels.")
       if (self.svdq_kwargs["lora_layout"] == "row_major"
-          and self.svdq_kwargs["runtime_kernel"] != "cute"):
+          and self.svdq_kwargs["runtime_kernel"] not in ("cute", "tilelang")):
         raise ValueError(
           "svdq_kwargs['lora_layout'] = 'row_major' requires "
-          "svdq_kwargs['runtime_kernel'] = 'cute'; it selects the CuTe producer's row-major "
+          "svdq_kwargs['runtime_kernel'] = 'cute' or 'tilelang'; it selects a row-major "
           "BF16 D.")
       # `row_major` is accepted with `fused_mlp`: the GELU passes run on either layout. Only the
       # SwiGLU pass needs the native activation producer, and it skips (with a warning) instead of

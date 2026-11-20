@@ -84,10 +84,12 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     "--svdq-runtime-kernel",
     type=str,
     default=None,
-    choices=("native", "cute", "flashinfer", "flashinfer+cute-dsl", "flashinfer+cutlass-sm120"),
+    choices=("native", "cute", "tilelang", "flashinfer", "flashinfer+cute-dsl",
+             "flashinfer+cutlass-sm120"),
     help=("SVDQ GEMM family. Default: auto (native for INT4 and NVFP4). The flashinfer runtimes "
           "are comparison runtimes that derive their pack from the checkpoint at load time; bare "
-          "'flashinfer' maps to 'flashinfer+cutlass-sm120'."),
+          "'flashinfer' maps to 'flashinfer+cutlass-sm120'. 'tilelang' targets SM100-family GPUs "
+          "such as Jetson Thor."),
   )
   parser.add_argument(
     "--verbose",

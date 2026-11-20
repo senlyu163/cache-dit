@@ -966,21 +966,23 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "--svdq-runtime-kernel",
     type=str,
     default=None,
-    choices=["native", "cute", "flashinfer", "flashinfer+cute-dsl", "flashinfer+cutlass-sm120"],
+    choices=["native", "cute", "tilelang", "flashinfer", "flashinfer+cute-dsl",
+             "flashinfer+cutlass-sm120"],
     help=("SVDQ GEMM family. Default: auto (native for INT4 and NVFP4). The flashinfer runtimes "
           "run FlashInfer's own NVFP4 SVDQuant chain on a pack derived from the checkpoint; they "
           "are comparison runtimes, not a drop-in replacement. Bare 'flashinfer' maps to "
           "'flashinfer+cutlass-sm120' (fused prefix, ranks 32/64); use 'flashinfer+cute-dsl' for "
-          "the shape-pinned CuTe chain, which covers every rank."),
+          "the shape-pinned CuTe chain, which covers every rank. 'tilelang' targets SM100-family "
+          "GPUs such as Jetson Thor."),
   )
   parser.add_argument(
     "--svdq-lora-layout",
     type=str,
     default=None,
     choices=["native", "row_major"],
-    help=("Layout of the LoRA-down activation D. Default: auto (row_major for CuTe, native "
-          "otherwise). 'row_major' requires --svdq-runtime cute. The gated-MLP fusion needs "
-          "'native'."),
+    help=("Layout of the LoRA-down activation D. Default: auto (row_major for CuTe and TileLang, "
+          "native otherwise). 'row_major' requires --svdq-runtime-kernel cute or tilelang. "
+          "The gated-MLP fusion needs 'native'."),
   )
   parser.add_argument(
     "--svdq-few-shot-steps",
