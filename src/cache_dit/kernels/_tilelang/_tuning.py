@@ -1,19 +1,17 @@
-"""Kernel-config selection of the TileLang SVDQ kernels, tuned on Jetson Thor (20 SMs, sm_110a).
+"""Kernel-config selection of the TileLang SVDQ NVFP4 kernels, tuned on Jetson Thor (20 SMs, sm_110a).
 
-Defaults are rules derived from measurements on Thor (see
-``docs/developer_guide/SVDQ_TILELANG_THOR.md``); ``configs/thor_sm110.json`` (written by
-``tools/tilelang/autotune_svdq_thor.py``) overrides them per (format, N, K, rank, M-bucket).
+``configs/thor_sm110.json`` (written by ``tools/tilelang/autotune_svdq_thor.py``) holds measured
+winners per (kind, N, K, rank, M-bucket); shapes without an entry use the rules below, which are
+derived from the same measurements (see ``docs/developer_guide/SVDQ_TILELANG_THOR.md``):
 
-NVFP4 GEMM findings on Thor (4096x3072x3072, rank 32):
-
-* BN = 256 (one 128 x 256 TMEM accumulator, two epilogue warpgroups) beats BN = 128: the weight tile
-  is shared by twice the FLOPs, which matters because L2 -> SM bandwidth, not the tensor core, limits
-  the mainloop;
-* 2-CTA clusters with the weight tile TMA-multicast (``cluster_m``) cut the L2 traffic again;
-* storing the BF16 output straight from registers frees 32 KB of shared memory for a 4th stage;
-* row-major tile order (N fastest) with swizzle group 2 keeps concurrently written output rows
-  contiguous in DRAM pages: 214 -> 186 us, on par with cuBLASLt's NVFP4 GEMM (which does not fuse
-  the LoRA / scale / bias work).
+* GEMM: 2-CTA ``cta_group::2`` 256 x 256 pair tiles (each SM receives only half of the W tile; the
+  mainloop is bound by L2 -> SM bytes), 4 stages, BF16 output stored with ``evict_first``;
+* tile order: the operand that is re-streamed per panel must stay L2 resident (32 MB on Thor) while
+  the other one streams through exactly once. ``raster="n"`` (N fastest) re-streams W per M panel,
+  ``raster="m"`` re-streams A per N panel; the re-streamed operand is loaded ``evict_last`` and the
+  streamed one with the default policy (``evict_first`` there lets dirty lines of the *previous*
+  kernel outlive it);
+* producer: one persistent CTA per SM over equal unit ranges, ``x`` loaded ``evict_first``.
 """
 
 from __future__ import annotations
@@ -28,6 +26,7 @@ from ._layouts import ceil_div
 
 _CONFIG_FILE = Path(__file__).with_name("configs") / "thor_sm110.json"
 _M_BUCKETS = (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+_L2_BYTES = 32 * 1024 * 1024
 
 
 def m_bucket(m: int) -> int:
@@ -50,53 +49,58 @@ def _load_overrides() -> dict:
     return {}
 
 
-def _key(kind: str, fp4: bool, n: int, k: int, rank: int, m: int) -> str:
-  return f"{kind}|{'fp4' if fp4 else 'int4'}|N{n}|K{k}|R{rank}|M{m_bucket(m)}"
+def config_key(kind: str, n: int, k: int, rank: int, m: int) -> str:
+  return f"{kind}|N{n}|K{k}|R{rank}|M{m_bucket(m)}"
 
 
-def default_gemm_config(m: int, n: int, k: int, rank: int, fp4: bool) -> dict:
+def default_gemm_config(m: int, n: int, k: int, rank: int) -> dict:
   """Heuristic GEMM config (see the module docstring)."""
 
-  sms = num_sms()
-  if fp4:
-    tiles_256 = ceil_div(m, 128) * ceil_div(n, 256)
-    block_n = 256 if tiles_256 >= sms else 128
-    cfg = {
-      "block_N": block_n,
-      "num_stages": 4 if block_n == 256 else 6,
-      "group_size": 2,
-      "column_major": False,
-      "cluster_m": ceil_div(m, 128) >= 2 and sms % 2 == 0,
-      "w_evict_last": True,
-      "direct_store": True,
-    }
-    return cfg
-  # INT4 (dequantize-to-16-bit tcgen05 GEMM)
-  return {
-    "block_N": 128,
-    "num_stages": 4,
-    "group_size": 2,
-    "column_major": False,
-  }
+  del rank
+  a_bytes = m * k // 2 * 9 // 8  # codes + scale atoms
+  w_bytes = n * k // 2 * 9 // 8
+  cfg = {"block_N": 256, "num_stages": 4, "cta2": True, "out_policy": "evict_first"}
+  n_tiles = ceil_div(n, 256)
+  pairs = ceil_div(ceil_div(m, 128), 2)
+  if w_bytes > a_bytes:
+    # W is the big operand: stream it once (N panels) and re-read A from L2.
+    if a_bytes <= _L2_BYTES // 2:
+      cfg.update(raster="m", swizzle=min(4, n_tiles), a_policy="evict_last", w_policy=None)
+    else:
+      cfg.update(raster="m", swizzle=n_tiles, a_policy=None, w_policy="evict_last")
+  else:
+    # A is the big operand: stream it once (M panels) and re-read W from L2.
+    if w_bytes <= _L2_BYTES // 2:
+      cfg.update(raster="n", swizzle=min(2, pairs), a_policy=None, w_policy="evict_last")
+    else:
+      cfg.update(raster="m", swizzle=n_tiles, a_policy=None, w_policy="evict_last")
+  return cfg
 
 
-def default_quant_config(m: int, k: int, rank: int, fp4: bool) -> dict:
+def default_quant_config(m: int, k: int, rank: int) -> dict:
   """Heuristic producer config."""
 
-  return {"num_stages": 4, "sub_tiles": 2, "x_evict_first": True, "staged_store": True}
+  del m, k, rank
+  return {"num_stages": 4, "x_policy": "evict_first"}
 
 
-def gemm_config(m: int, n: int, k: int, rank: int, fp4: bool) -> dict:
+def gemm_config(m: int, n: int, k: int, rank: int) -> dict:
   """GEMM config: tuned override for this (N, K, rank, M-bucket) if present, else the heuristic."""
 
-  cfg = default_gemm_config(m, n, k, rank, fp4)
-  cfg.update(_load_overrides().get(_key("gemm", fp4, n, k, rank, m), {}))
+  cfg = default_gemm_config(m, n, k, rank)
+  cfg.update(_load_overrides().get(config_key("gemm", n, k, rank, m), {}))
   return cfg
 
 
-def quant_config(m: int, k: int, rank: int, fp4: bool) -> dict:
+def quant_config(m: int, k: int, rank: int) -> dict:
   """Producer config: tuned override if present, else the heuristic."""
 
-  cfg = default_quant_config(m, k, rank, fp4)
-  cfg.update(_load_overrides().get(_key("quant", fp4, 0, k, rank, m), {}))
+  cfg = default_quant_config(m, k, rank)
+  cfg.update(_load_overrides().get(config_key("quant", 0, k, rank, m), {}))
   return cfg
+
+
+__all__ = [
+  "config_key", "default_gemm_config", "default_quant_config", "gemm_config", "quant_config",
+  "m_bucket", "num_sms"
+]

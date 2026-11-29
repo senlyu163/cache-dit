@@ -1,4 +1,4 @@
-"""TileLang tcgen05 kernels for SVDQuant W4A4 (NVFP4 / INT4) on Blackwell, tuned for Jetson Thor.
+"""TileLang tcgen05 kernels for SVDQuant W4A4 NVFP4 on Blackwell, tuned for Jetson Thor.
 
 Optional backend: ``tilelang`` is imported lazily, only when a kernel is built. See
 ``docs/developer_guide/SVDQ_TILELANG_THOR.md`` for the design, layouts and measured results.

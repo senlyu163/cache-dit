@@ -1,9 +1,9 @@
-"""Pure-PyTorch reference of the SVDQuant W4A4 math (NVFP4 / INT4) used by tests and benchmarks.
+"""Pure-PyTorch reference of the SVDQuant W4A4 NVFP4 math used by tests and benchmarks.
 
-The quantizers reproduce the native/CuTe producers (``csrc/kernels/svdq/cute/fp4/quantize_w4a4.cu``,
-``native/core/gemm_w4a4.cuh``) in IEEE fp32; the kernels use the same formulas with
-``__fdividef`` / ``rcp.approx`` / fast-math scaling, so a few elements may differ by one code at
-exact rounding boundaries (tests bound the mismatch fraction instead of requiring equality).
+The quantizer reproduces the native/CuTe producers (``csrc/kernels/svdq/cute/fp4/quantize/``) in
+IEEE fp32; the kernels use the same formulas with ``__fdividef`` / ``rcp.approx`` / fast-math
+scaling, so a few elements may differ by one code at exact rounding boundaries (tests bound the
+mismatch fraction instead of requiring equality).
 """
 
 from __future__ import annotations
@@ -39,25 +39,6 @@ def quantize_nvfp4_ref(x: torch.Tensor,
   return codes, scale.to(torch.float8_e4m3fn)
 
 
-def quantize_int4_ref(x: torch.Tensor,
-                      smooth: torch.Tensor | None,
-                      act_unsigned: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-  """INT4 activation quantization of the producers (per 64-element group).
-
-  :returns: ``(codes int8 [M, K] in [-8, 7] (or [0, 15]), scales [M, K / 64] in x.dtype)``.
-  """
-
-  xs = smooth_activation(x, smooth)
-  m, k = xs.shape
-  groups = xs.view(m, k // 64, 64)
-  amax = groups.abs().amax(-1)
-  scale = amax * (1.0 / (15.0 if act_unsigned else 7.0))
-  q = torch.round(groups / scale[..., None]).nan_to_num(0.0)  # round half to even (cvt.rni)
-  lo, hi = (0, 15) if act_unsigned else (-8, 7)
-  codes = q.clamp(lo, hi).to(torch.int8).view(m, k)
-  return codes, scale.to(x.dtype)
-
-
 def lora_down_ref(x: torch.Tensor, proj_down: torch.Tensor | None) -> torch.Tensor | None:
   """``D = x @ proj_down`` with fp32 accumulation, rounded to the activation dtype."""
 
@@ -72,13 +53,6 @@ def dequant_nvfp4(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
   rows, k = codes.shape
   v = L.e2m1_decode(codes).view(rows, k // 16, 16)
   return (v * scales.float()[..., None]).view(rows, k)
-
-
-def dequant_int4(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-  """``codes * scales`` (64-element groups) as fp32 ``[rows, K]``; ``scales`` is ``[rows, K/64]``."""
-
-  rows, k = codes.shape
-  return (codes.float().view(rows, k // 64, 64) * scales.float()[..., None]).view(rows, k)
 
 
 def svdq_gemm_ref(a_deq: torch.Tensor,

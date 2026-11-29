@@ -1,4 +1,4 @@
-"""Tests of the TileLang tcgen05 SVDQuant W4A4 kernels (NVFP4 / INT4, SM100 family / Jetson Thor).
+"""Tests of the TileLang tcgen05 SVDQuant W4A4 NVFP4 kernels (SM100 family / Jetson Thor).
 
 CPU tests cover the layout helpers; GPU tests are skipped unless TileLang is importable and the GPU
 is an SM100-family device (compute capability 10.x / 11.x). Run from the repository root::
@@ -66,34 +66,39 @@ def test_fold_lora_up_matches_unfolded_math() -> None:
   assert torch.allclose(fused, plain, rtol=1e-4, atol=1e-4)
 
 
-def test_int4_native_pack_round_trip() -> None:
-  from cache_dit.quantization.svdquant.packing import SVDQWeightPacker
+def test_tile_codes_round_trip() -> None:
+  codes = torch.randint(0, 256, (300, 384), dtype=torch.uint8)  # K = 768
+  tiled = L.tile_codes(codes)
+  assert tiled.shape == (384, 384)
+  assert torch.equal(L.untile_codes(tiled, 300), codes)
+  # tile (row block 1, stage 2) is one contiguous 16 KB chunk
+  chunk = tiled.view(-1)[(1 * 3 + 2) * 128 * 128:(1 * 3 + 3) * 128 * 128].view(128, 128)
+  assert torch.equal(chunk, codes[128:256, 256:384])
+  last = tiled.view(-1)[(2 * 3 + 0) * 128 * 128:(2 * 3 + 1) * 128 * 128].view(128, 128)
+  assert torch.equal(last[:44], codes[256:300, 0:128]) and bool((last[44:] == 0).all())
 
-  g = torch.Generator().manual_seed(2)
-  n, k, r = 256, 512, 32
-  codes = torch.randint(-8, 8, (n, k), generator=g, dtype=torch.int32)
-  scales = (torch.rand(n, k // 64, generator=g) + 0.1).to(torch.bfloat16)
-  pk = SVDQWeightPacker(bits=4)
-  q = pk.pack_weight(codes.clone())
-  ws = pk.pack_scale(scales, 64)
-  up = torch.randn(n, r, generator=g).to(torch.bfloat16)
-  down = torch.randn(r, k, generator=g).to(torch.bfloat16)
-  vec_b = torch.randn(n, generator=g).to(torch.bfloat16)
-  vec_s = (torch.rand(k, generator=g) + 0.5).to(torch.bfloat16)
-  d = L.convert_svdq_int4_pack_to_tilelang(q, ws, pk.pack_lowrank_weight(up, down=False),
-                                           pk.pack_lowrank_weight(down, down=True),
-                                           pk.pack_scale(vec_b, -1), pk.pack_scale(vec_s, -1))
-  unpacked = (L.unpack_nibbles(d["qweight"]).to(torch.int32) ^ 8) - 8
-  assert torch.equal(unpacked, codes)
-  assert torch.equal(d["wscales"], scales.T)
-  assert torch.equal(d["proj_up"], up)
-  assert torch.equal(d["proj_down"], down.T)
-  assert torch.equal(d["bias"], vec_b) and torch.equal(d["smooth"], vec_s)
+
+def test_producer_partition_covers_every_unit_once() -> None:
+  from cache_dit.kernels._tilelang.svdq_quant import unit_partition
+
+  for m, k, workers in [(4096, 3072, 20), (1000, 704, 20), (77, 192, 20), (300, 12288, 7)]:
+    units, ku, maxc = unit_partition(m, k, workers)
+    p = min(workers, units)
+    ranges = [((w * units) // p, ((w + 1) * units) // p) for w in range(p)]
+    assert ranges[0][0] == 0 and ranges[-1][1] == units
+    assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
+    assert 1 <= maxc <= p and ku == -(-k // 256)
 
 
 # ----------------------------------------------------------------------------------------------
 # GPU: kernels
 # ----------------------------------------------------------------------------------------------
+def _codes(c):
+  """Nibble codes -> the GEMM's code layout (tiled when K % 256 == 0)."""
+  packed = L.pack_nibbles(c)
+  return L.tile_codes(packed) if L.codes_tiled(c.shape[1]) else packed
+
+
 def _rand_nvfp4(rows, k, g):
   codes = torch.randint(0, 16, (rows, k), generator=g).to(torch.uint8)
   sf = (torch.rand(rows, k // 16, generator=g) * 2 + 0.25).to(torch.float8_e4m3fn)
@@ -101,9 +106,9 @@ def _rand_nvfp4(rows, k, g):
 
 
 @pytest.mark.parametrize("m,k,rank,smooth", [(4096, 3072, 32, True), (300, 1152, 16, True),
-                                             (77, 704, 0, False), (1000, 3072, 128, True)])
-@pytest.mark.parametrize("fp4", [True, False])
-def test_quantize_matches_reference(m, k, rank, smooth, fp4) -> None:
+                                             (77, 704, 0, False), (1000, 3072, 128, True),
+                                             (256, 192, 48, True), (4096, 12288, 32, True)])
+def test_quantize_matches_reference(m, k, rank, smooth) -> None:
   _require_gpu()
   from cache_dit.kernels._tilelang.svdq import _quantize_impl, _rcp_smooth
 
@@ -111,34 +116,38 @@ def test_quantize_matches_reference(m, k, rank, smooth, fp4) -> None:
   x = (torch.randn(m, k, generator=g) * 2).to(torch.bfloat16).cuda()
   sm = (torch.rand(k, generator=g) * 1.5 + 0.5).to(torch.bfloat16).cuda() if smooth else None
   pd = (torch.randn(k, rank, generator=g) * 0.05).to(torch.bfloat16).cuda() if rank else None
-  qa, asc, la = _quantize_impl(x, _rcp_smooth(sm, torch.bfloat16), pd.T.contiguous() if rank else None,
-                               rank, L.rank_pad(rank), fp4, False)
-  codes = L.unpack_nibbles(qa)
-  if fp4:
-    rc, rs = ref.quantize_nvfp4_ref(x, sm)
+  rc, rs = ref.quantize_nvfp4_ref(x, sm)
+  valid = (rs.float() > 0).repeat_interleave(16, dim=1)
+  for _ in range(2):  # the second launch checks that the LoRA-down reduction counters were reset
+    qa, asc, la = _quantize_impl(x, _rcp_smooth(sm), pd.T.contiguous() if rank else None, rank,
+                                 L.rank_pad(rank))
+    if L.codes_tiled(k):  # qact is a [M, K/2] view of the tiled codes of ceil(M/128)*128 rows
+      qa = L.untile_codes(qa.as_strided((L.ceil_div(m, 128) * 128, k // 2), (k // 2, 1)), m)
+    codes = L.unpack_nibbles(qa)
     ks = L.unpack_sf_atoms(asc, m, k // 16)
     assert (ks.view(torch.uint8) != rs.view(torch.uint8)).float().mean().item() == 0.0
-    valid = (rs.float() > 0).repeat_interleave(16, dim=1)
     # rcp.approx vs IEEE division only differ at exact rounding boundaries
     assert ((codes != rc) & valid).float().mean().item() < 1e-3
-  else:
-    rc, rs = ref.quantize_int4_ref(x, sm)
-    kc = ((codes.to(torch.int16) ^ 8) - 8).to(torch.int8)
-    assert torch.equal(asc[:, :m].T, rs)
-    assert (kc != rc).float().mean().item() < 2e-3
-  if rank:
-    lerr = ref.error_metrics(la[:, :rank], ref.lora_down_ref(x, pd))["rel_l2"]
-    assert lerr < 2e-3
+    if m % 128:  # rows past M inside the last 128-row block carry zero scales
+      full = L.unpack_sf_atoms(asc, L.ceil_div(m, 128) * 128, k // 16)
+      assert bool((full[m:].view(torch.uint8) == 0).all())
+    if rank:
+      assert ref.error_metrics(la[:, :rank], ref.lora_down_ref(x, pd))["rel_l2"] < 2e-3
+      assert bool((la[:, rank:] == 0).all())
+
+
+_GEMM_CONFIGS = [
+  dict(block_N=256, num_stages=4, raster="n", swizzle=2, cta2=True),
+  dict(block_N=256, num_stages=4, raster="m", swizzle=4, cta2=False, cluster=2,
+       a_policy="evict_last", w_policy=None),
+  dict(block_N=128, num_stages=6, raster="n", swizzle=1, cta2=False, cluster=1),
+]
 
 
 @pytest.mark.parametrize("m,n,k,rank", [(4096, 3072, 3072, 32), (1000, 3072, 3072, 128),
                                         (77, 1536, 1152, 16), (300, 640, 704, 48),
-                                        (256, 3072, 3072, 0)])
-@pytest.mark.parametrize("cfg", [
-  dict(block_N=256, num_stages=4, group_size=2, column_major=False, cluster_m=True,
-       w_evict_last=True, direct_store=True),
-  dict(block_N=128, num_stages=4, group_size=1, column_major=True, cluster_m=False),
-])
+                                        (256, 3072, 3072, 0), (384, 384, 512, 32)])
+@pytest.mark.parametrize("cfg", _GEMM_CONFIGS)
 def test_nvfp4_gemm_matches_reference(m, n, k, rank, cfg) -> None:
   _require_gpu()
   from cache_dit.kernels._tilelang.svdq_nvfp4 import gemm_w4a4_fp4
@@ -151,10 +160,10 @@ def test_nvfp4_gemm_matches_reference(m, n, k, rank, cfg) -> None:
   lu = (torch.randn(n, rank, generator=g) * 0.5).to(torch.bfloat16).cuda()
   sc = (torch.rand(n, generator=g) + 0.5).cuda()
   bias = torch.randn(n, generator=g).to(torch.bfloat16).cuda()
-  out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
+  out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
   kern = gemm_w4a4_fp4(m, n, k, rp, rank, True, True, **cfg)
   # Keep every operand alive across the launch (raw pointers do not hold references).
-  ops = [L.pack_nibbles(ca), L.pack_sf_atoms(sa), L.pack_nibbles(cw), L.pack_sf_atoms(sw)]
+  ops = [_codes(ca), L.pack_sf_atoms(sa), _codes(cw), L.pack_sf_atoms(sw)]
   lora = [L.pad_rank(la, rp), L.pad_rank(lu, rp)] if rank else []
   kern(*[t.data_ptr() for t in ops], *([t.data_ptr() for t in lora] if rank else [0, 0]),
        sc.data_ptr(), bias.data_ptr(), out.data_ptr())
@@ -163,58 +172,42 @@ def test_nvfp4_gemm_matches_reference(m, n, k, rank, cfg) -> None:
   if rank:
     y = y + la.float() @ lu.float().T
   y = y * sc[None] + bias.float()[None]
+  assert not torch.isnan(out.float()).any()
   assert ref.error_metrics(out, y)["rel_l2"] < 5e-3
 
 
-@pytest.mark.parametrize("m,n,k,rank,dtype", [(4096, 3072, 3072, 32, torch.bfloat16),
-                                              (1000, 3072, 1152, 16, torch.float16),
-                                              (300, 640, 704, 48, torch.bfloat16)])
-def test_int4_gemm_matches_reference(m, n, k, rank, dtype) -> None:
+def test_nvfp4_gemm_without_scale_and_bias() -> None:
   _require_gpu()
-  from cache_dit.kernels._tilelang.svdq_int4 import gemm_w4a4_int4
+  from cache_dit.kernels._tilelang.svdq_nvfp4 import gemm_w4a4_fp4
 
   g = torch.Generator().manual_seed(5)
-  qa = torch.randint(-8, 8, (m, k), generator=g).to(torch.int8)
-  qw = torch.randint(-8, 8, (n, k), generator=g).to(torch.int8)
-  sa = (torch.rand(m, k // 64, generator=g) * 0.02 + 0.005).to(dtype)
-  sw = (torch.rand(n, k // 64, generator=g) * 0.02 + 0.005).to(dtype)
-  m_pad = L.ceil_div(m, 128) * 128
-  a_s = torch.zeros(k // 64, m_pad, dtype=dtype)
-  a_s[:, :m] = sa.T
-  rp = L.rank_pad(rank)
-  la = (torch.randn(m, rank, generator=g) * 0.3).to(dtype)
-  lu = (torch.randn(n, rank, generator=g) * 0.3).to(dtype)
-  bias = torch.randn(n, generator=g).to(dtype)
-  out = torch.empty(m, n, dtype=dtype, device="cuda")
-  dname = "bfloat16" if dtype == torch.bfloat16 else "float16"
-  kern = gemm_w4a4_int4(m, n, k, rp, rank, True, dname)
-  tensors = [
-    L.pack_nibbles((qa.to(torch.int16) & 0xF).to(torch.uint8)).cuda(), a_s.cuda(),
-    L.pack_nibbles((qw.to(torch.int16) & 0xF).to(torch.uint8)).cuda(), sw.T.contiguous().cuda(),
-    L.pad_rank(la, rp).cuda(), L.pad_rank(lu, rp).cuda(), bias.cuda()
-  ]
-  kern(*[t.data_ptr() for t in tensors], out.data_ptr())
+  m, n, k, rank = 520, 768, 1024, 32
+  ca, sa = _rand_nvfp4(m, k, g)
+  cw, sw = _rand_nvfp4(n, k, g)
+  la = (torch.randn(m, rank, generator=g) * 0.5).to(torch.bfloat16).cuda()
+  lu = (torch.randn(n, rank, generator=g) * 0.5).to(torch.bfloat16).cuda()
+  out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
+  kern = gemm_w4a4_fp4(m, n, k, 64, rank, False, False)
+  ops = [_codes(ca), L.pack_sf_atoms(sa), _codes(cw), L.pack_sf_atoms(sw),
+         L.pad_rank(la, 64), L.pad_rank(lu, 64)]
+  kern(*[t.data_ptr() for t in ops], 0, 0, out.data_ptr())
   torch.cuda.synchronize()
-  y = ref.svdq_gemm_ref(ref.dequant_int4(qa.float(), sa), ref.dequant_int4(qw.float(), sw), la, lu,
-                        bias)
-  assert ref.error_metrics(out, y.cuda())["rel_l2"] < 5e-3
+  y = ref.dequant_nvfp4(ca, sa) @ ref.dequant_nvfp4(cw, sw).T + la.float() @ lu.float().T
+  assert ref.error_metrics(out, y)["rel_l2"] < 5e-3
 
 
 # ----------------------------------------------------------------------------------------------
 # GPU: SVDQW4A4Linear(runtime_kernel="tilelang")
 # ----------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("precision", ["nvfp4", "int4"])
-def test_svdq_linear_tilelang_runtime(precision) -> None:
-  _require_gpu()
-  from cache_dit.quantization.svdquant import SVDQW4A4Linear, quantize_linear_svdq_w4a4
+def _quantized_linear(k, n, rank, seed=6):
+  from cache_dit.quantization.svdquant import SVDQW4A4Linear, _quantize_svdq_w4a4_layer
 
-  torch.manual_seed(6)
-  k, n, rank = 1152, 768, 32
+  torch.manual_seed(seed)
   lin = nn.Linear(k, n, bias=True).cuda().to(torch.bfloat16)
-  sd = quantize_linear_svdq_w4a4(lin,
+  sd = _quantize_svdq_w4a4_layer(lin,
                                  torch.randn(128, k, device="cuda", dtype=torch.bfloat16),
                                  rank=rank,
-                                 precision=precision,
+                                 precision="nvfp4",
                                  torch_dtype=torch.bfloat16,
                                  device="cuda",
                                  return_state_dict=True)
@@ -222,29 +215,60 @@ def test_svdq_linear_tilelang_runtime(precision) -> None:
                        n,
                        rank=rank,
                        bias=True,
-                       precision=precision,
+                       precision="nvfp4",
                        runtime_kernel="tilelang",
                        torch_dtype=torch.bfloat16,
                        device="cuda")
   mod.load_state_dict(sd)
+  return lin, mod
+
+
+def _fp32_reference(x, mod):
+  from cache_dit.quantization.svdquant.packing import convert_svdq_nvfp4_pack_to_cute
+
+  n, k = mod._padded_out_features, mod._padded_in_features
+  q, ws, up, down, b, wcs, sm = convert_svdq_nvfp4_pack_to_cute(mod.qweight, mod.wscales,
+                                                                mod.proj_up, mod.proj_down,
+                                                                mod.bias, mod.wcscales,
+                                                                mod.smooth_factor)
+  w_deq = ref.dequant_nvfp4(L.unpack_nibbles(q), L.unpack_sf_atoms(ws, n, k // 16))
+  ac, asf = ref.quantize_nvfp4_ref(x, sm)
+  y = ref.svdq_gemm_ref(ref.dequant_nvfp4(ac, asf), w_deq, ref.lora_down_ref(x, down), up, b,
+                        wcs, 1.0)
+  return y[:, :mod.out_features]
+
+
+@pytest.mark.parametrize("k,n,rank,lead", [(1152, 768, 32, (3, 111)), (704, 640, 48, (300,)),
+                                           (1008, 1000, 16, (77,))])
+def test_svdq_linear_tilelang_runtime(k, n, rank, lead) -> None:
+  _require_gpu()
+  lin, mod = _quantized_linear(k, n, rank)
   assert mod.lora_layout == "row_major"
-  x = torch.randn(3, 111, k, device="cuda", dtype=torch.bfloat16)
+  x = torch.randn(*lead, k, device="cuda", dtype=torch.bfloat16)
   with torch.no_grad():
     y = mod(x)
     y_bf = lin(x)
-  assert y.shape == (3, 111, n)
-  # quantization error vs the BF16 layer stays at the level of the format
+    out = torch.empty_like(y)
+    y_out = mod(x, output=out)
+  assert y.shape == (*lead, n)
+  assert torch.equal(y, y_out)
+  # The kernels implement the native SVDQ NVFP4 contract: match its fp32 reference closely ...
+  x2 = x.reshape(-1, k)
+  if mod._needs_k_pad:
+    x2 = torch.nn.functional.pad(x2, (0, mod._padded_in_features - k))
+  assert ref.error_metrics(y.reshape(-1, n), _fp32_reference(x2, mod))["rel_l2"] < 1e-2
+  # ... and the quantization error vs the BF16 layer stays at the level of the format.
   assert ref.error_metrics(y, y_bf)["cosine"] > 0.98
-  if precision == "int4":
-    nat = SVDQW4A4Linear(k, n, rank=rank, bias=True, precision="int4", torch_dtype=torch.bfloat16,
-                         device="cuda")
-    nat.load_state_dict(sd)
-    with torch.no_grad():
-      assert ref.error_metrics(y, nat(x))["rel_l2"] < 3e-2
 
 
-@pytest.mark.parametrize("precision", ["nvfp4", "int4"])
-def test_svdq_quantizer_creates_tilelang_runtime(precision) -> None:
+def test_svdq_linear_tilelang_rejects_int4() -> None:
+  from cache_dit.quantization.svdquant import SVDQW4A4Linear
+
+  with pytest.raises(ValueError, match="nvfp4"):
+    SVDQW4A4Linear(256, 256, rank=32, precision="int4", runtime_kernel="tilelang")
+
+
+def test_svdq_quantizer_creates_tilelang_runtime() -> None:
   _require_gpu()
   import cache_dit
   from cache_dit import QuantizeConfig
@@ -256,7 +280,7 @@ def test_svdq_quantizer_creates_tilelang_runtime(precision) -> None:
   with torch.no_grad():
     expected = lin(x)
     config = QuantizeConfig(
-      quant_type=f"svdq_{precision}_r32_dq",
+      quant_type="svdq_nvfp4_r32_dq",
       regional_quantize=False,
       svdq_kwargs={"runtime_kernel": "tilelang", "lora_layout": "row_major"},
     )
@@ -264,3 +288,25 @@ def test_svdq_quantizer_creates_tilelang_runtime(precision) -> None:
     y = mod(x)
   assert y.shape == expected.shape
   assert ref.error_metrics(y, expected)["cosine"] > 0.98
+
+
+def test_tilelang_ops_are_cuda_graph_capturable() -> None:
+  _require_gpu()
+  from cache_dit.kernels._tilelang import svdq as tl
+
+  _, mod = _quantized_linear(512, 384, 32)
+  pack = mod._get_tilelang_pack()
+  x = torch.randn(200, 512, device="cuda", dtype=torch.bfloat16)
+  with torch.no_grad():
+    y_eager = tl.svdq_linear_w4a4_tilelang(x, pack)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+      tl.svdq_linear_w4a4_tilelang(x, pack)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+      y_graph = tl.svdq_linear_w4a4_tilelang(x, pack)
+    graph.replay()
+    torch.cuda.synchronize()
+  assert torch.equal(y_eager, y_graph)

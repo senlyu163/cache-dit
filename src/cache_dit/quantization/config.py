@@ -86,7 +86,8 @@ _SVDQ_KWARGS_DEFAULTS: dict[str, Any] = {
   # - None: automatic selection; INT4 and NVFP4 both use the native runtime.
   # - native: native INT4 or NVFP4 implementation.
   # - cute: SM120 CuTe NVFP4 path with fused BF16 LoRA-up; invalid for INT4.
-  # - tilelang: SM100-family (e.g. Jetson Thor) TileLang tcgen05 kernels, NVFP4 and INT4.
+  # - tilelang: SM100-family (e.g. Jetson Thor) TileLang tcgen05 kernels, NVFP4 only (the
+  #   Blackwell tcgen05 tensor cores have no INT4 MMA); bf16 only, rank % 16 == 0.
   # - flashinfer: FlashInfer's own NVFP4 SVDQuant chain on a pack derived from this
   #   checkpoint. Comparison runtime only: folding the per-channel subscale into one
   #   FP8 block scale costs an extra e4m3 re-encode, so it is not bit-equivalent to
@@ -743,8 +744,9 @@ class QuantizeConfig:
                              f"for SVDQ-{precision.upper()}; leave it at its default value.")
       runtime_kernel = self.svdq_kwargs["runtime_kernel"] or ""
       is_flashinfer = runtime_kernel.startswith("flashinfer")
-      if runtime_kernel == "cute" and _get_svdq_precision(self.quant_type) == "int4":
-        raise ValueError("svdq_kwargs['runtime_kernel'] = 'cute' is only supported for NVFP4.")
+      if runtime_kernel in ("cute", "tilelang") and _get_svdq_precision(self.quant_type) == "int4":
+        raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is only supported "
+                         "for NVFP4.")
       if is_flashinfer:
         from ..kernels.flashinfer import CUTLASS_SM120_LORA_RANKS, CUTLASS_SM120_RUNTIME
 
