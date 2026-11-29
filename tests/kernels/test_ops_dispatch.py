@@ -24,6 +24,12 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("fp8_quantize_gemm", fp8_ops),
     ("fp8_quantize_swiglu", fp8_ops),
     ("fp8_gemm", fp8_ops),
+    ("ulysses_fp4_o_permute_quant", ulysses_ops),
+    ("ulysses_fp4_o_permute_dequant", ulysses_ops),
+    ("ulysses_fp4_per_token_quant", ulysses_ops),
+    ("ulysses_fp4_per_token_dequant", ulysses_ops),
+    ("ulysses_fp4_qkv_permute_quant", ulysses_ops),
+    ("ulysses_fp4_qkv_permute_dequant", ulysses_ops),
     ("ulysses_fp8_o_permute_quant", ulysses_ops),
     ("ulysses_fp8_o_permute_dequant", ulysses_ops),
     ("ulysses_fp8_per_token_quant", ulysses_ops),
@@ -42,10 +48,18 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("flux3_klein_gated_residual_split", models_ops),
     ("svdq_quantize_w4a4", svdq_ops),
     ("svdq_gemm_w4a4", svdq_ops),
+    ("svdq_quantize_w8a8", svdq_ops),
+    ("svdq_gemm_w8a8", svdq_ops),
+    ("svdq_quantize_w4a8", svdq_ops),
+    ("svdq_gemm_w4a8", svdq_ops),
   ],
 )
 def test_public_api_is_reexported_from_domain_module(op_name: str, source_module) -> None:
   assert getattr(kernels, op_name) is getattr(source_module, op_name)
+
+
+def test_ulysses_internal_bridges_are_not_public() -> None:
+  assert all(not name.startswith("_call_") for name in ulysses_ops.__all__)
 
 
 def test_public_api_matches_all() -> None:
@@ -85,6 +99,18 @@ def test_svdq_has_single_public_gemm() -> None:
   assert not hasattr(kernels, "svdq_gemm_w4a4_ext")
   assert not hasattr(svdq_ops, "_svdq_gemm_w4a4_ext")
   assert not hasattr(svdq_ops, "_call_svdq_gemm_w4a4_native")
+
+
+@pytest.mark.skipif(not kernels.cuda_ext_is_available(),
+                    reason="requires the cache-dit CUDA extension")
+def test_svdq_pybind_exports_are_module_prefixed() -> None:
+  ops = cuda_ext._get_required_ops_module()
+  for name in ("svdq_gemm_w4a4", "svdq_quantize_w4a4", "svdq_gemm_w8a8", "svdq_quantize_w8a8",
+               "svdq_gemm_w4a8", "svdq_quantize_w4a8"):
+    assert hasattr(ops, name)
+  for name in ("gemm_w4a4", "quantize_w4a4", "gemm_w8a8", "quantize_w8a8", "gemm_w4a8",
+               "quantize_w4a8"):
+    assert not hasattr(ops, name)
 
 
 @pytest.mark.parametrize(

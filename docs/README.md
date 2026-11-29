@@ -15,18 +15,47 @@
   </p>
 </div>
 
-**Cache-DiT** is a PyTorch-native inference engine with [cache acceleration](https://cache-dit.readthedocs.io/en/latest/user_guide/CACHE_API/) (DBCache, TaylorSeers, FoCa, SCM, SVD-Cache, DMD-Cache, HiCache, etc), [quantization](https://cache-dit.readthedocs.io/en/latest/user_guide/QUANTIZATION/) (SVDQ/FP8/FP4/INT4), [cpu offload](https://cache-dit.readthedocs.io/en/latest/user_guide/OFFLOAD/) and [parallelism](https://cache-dit.readthedocs.io/en/latest/user_guide/CONTEXT_PARALLEL/) (CP/TP/USP/TE-P/VAE-P/2D-P/3D-P) for various DiTs and runs natively on NVIDIA GPUs, Huawei Ascend NPUs and AMD GPUs. 
+<p align="justify"><strong>Cache-DiT</strong> is fast, easy to use, and flexible for various DiTs. It is a PyTorch-native inference engine with <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/CACHE_API/">cache</a>, <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/QUANTIZATION/">quantization</a>, <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/OFFLOAD/">offload</a>, <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/CONTEXT_PARALLEL/">parallelism</a> and <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/ATTENTION/">attention backends</a> (FA-2/3, <a href="https://github.com/vipshop/ffpa-attn">ffpa-attn</a>, Sage-2/3), and runs natively on NVIDIA GPUs, Huawei Ascend NPUs and AMD GPUs. It covers <b>60+</b> DiT pipeline families (<b>150+</b> Variants). </p>
 
 <div align="center">
-  <i>Cache-DiT is fast, easy to use, and flexible for various DiTs.</i>
-  <img src=https://github.com/vipshop/cache-dit/raw/main/assets/arch_v2.png width=815px>
+  <img src=assets/arch_v3.png >
 </div>
-
-Cache-DiT is also compatible with torch.compile and fully integrates with [SGLang Diffusion](https://docs.sglang.io/diffusion/performance/cache/cache_dit.html), [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/), [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit), [xDiT](https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit). Cache-DiT now supports **60+🎉 DiT pipeline families (150+🎉 Variants)**, covering the vast majority of DiTs. For full support matrix and detailed usage, please refer to our docs at 📘[cache-dit.io](https://cache-dit.readthedocs.io/en/latest/).
 
 <div align="center">
-  <img src=https://github.com/vipshop/cache-dit/raw/main/assets/speedup_v5.png width=800px>
+  <img src=assets/parallel_speedup_flux.png >
 </div>
+
+<div align="center">
+  <p> <h2>🚀Quick Start: Unified CLI</h2> </p>
+</div>
+
+```bash
+pip install -U "cache-dit[quantization]" # quantization: torchao/bitsandbytes, etc.
+# cu13 wheel: CUDA extensions (SVDQuant-W{2,3,4,6,8}-A{4,6,8}, FP8/FP6/FP4 communication, etc).
+pip install -U "cache-dit[quantization]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
+```
+
+```bash
+# FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s)
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLUX.1-dev \
+  --prompt "A cat holding a sign that says hello world" \
+  --parallel-config 'ulysses=4' \
+  --quant-communicate-config 'bits=6' \
+  --cache-config 'DBCache,rdt=0.15' \
+  --calibrator-config 'taylorseer,order=1' \
+  --quantize-config 'float8_per_row' \
+  --attn-config 'FFPA,bits=8' \
+  --compile
+```
+
+The CLI starts both workers itself (`--launcher auto`), so no external `torchrun` is needed. Drop
+`--parallel-config` and `--quant-communicate-config` for the single-GPU stack, and use
+`CUDA_VISIBLE_DEVICES=0,1` when the two cards are the first in the box.
+`python3 -m cache_dit.generate list` prints every bundled example.
+
+More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). Other
+platforms, the source build and the full install matrix:
+📘[Installation](https://cache-dit.readthedocs.io/en/latest/user_guide/INSTALL/).
 
 <div align="center">
   <p> <h2>🚀Quick Start: Cache, Parallelism and Quantization</h2> </p>

@@ -298,12 +298,28 @@ def _required_svdquant_sources() -> list[str]:
     "csrc/kernels/svdq/native/gemm_w4a4_int4.cu",
     "csrc/kernels/svdq/native/gemm_w4a4_fp4.cu",
     "csrc/kernels/svdq/cute/fp4/gemm/gemm_w4a4.cu",
+    "csrc/kernels/svdq/cute/fp4/gemm/gemm_wNa4.cu",
     "csrc/kernels/svdq/cute/fp4/gemm/gemm_fused.cu",
     "csrc/kernels/svdq/cute/fp4/gemm/gemm_large_k.cu",
     "csrc/kernels/svdq/cute/fp4/quantize/quantize_uni.cu",
     "csrc/kernels/svdq/cute/fp4/quantize/quantize_r32.cu",
     "csrc/kernels/svdq/cute/fp4/quantize/quantize_r64.cu",
     "csrc/kernels/svdq/cute/fp4/quantize/quantize_r128.cu",
+    # CuTe W8A8 (SVDQ-FP8) GEMM with the fused BF16 LoRA-up epilogue.
+    "csrc/kernels/svdq/cute/fp8/gemm/gemm_w8a8.cu",
+    "csrc/kernels/svdq/cute/fp8/quantize/quantize_w8a8.cu",
+    "csrc/kernels/svdq/cute/fp8/quantize/quantize_w8a8_r32.cu",
+    "csrc/kernels/svdq/cute/fp8/quantize/quantize_w8a8_r64.cu",
+    "csrc/kernels/svdq/cute/fp8/quantize/quantize_w8a8_r128.cu",
+    # Mixed E4M3 x packed-E2M1 GEMM and the shared-producer W4A8 ABI.
+    "csrc/kernels/svdq/cute/fp8/gemm/gemm_w4a8.cu",
+    "csrc/kernels/svdq/cute/fp8/quantize/quantize_w4a8.cu",
+    # Block-scaled MXFP6 (E2M3 x E2M3) GEMM and its packed activation producer.
+    "csrc/kernels/svdq/cute/fp6/gemm/gemm_w6a6.cu",
+    "csrc/kernels/svdq/cute/fp6/quantize/quantize_w6a6.cu",
+    "csrc/kernels/svdq/cute/fp6/quantize/quantize_w6a6_r32.cu",
+    "csrc/kernels/svdq/cute/fp6/quantize/quantize_w6a6_r64.cu",
+    "csrc/kernels/svdq/cute/fp6/quantize/quantize_w6a6_r128.cu",
   ]
 
 
@@ -334,6 +350,20 @@ def _required_ulysses_sources() -> list[str]:
     "csrc/kernels/ulysses/fp8_qkv_permute_dequant.cu",
     "csrc/kernels/ulysses/fp8_o_permute_quant.cu",
     "csrc/kernels/ulysses/fp8_o_permute_dequant.cu",
+    "csrc/kernels/ulysses/fp6_per_token_quant.cu",
+    "csrc/kernels/ulysses/fp6_per_token_dequant.cu",
+    "csrc/kernels/ulysses/fp6_qkv_permute_quant.cu",
+    "csrc/kernels/ulysses/fp6_qkv_permute_dequant.cu",
+    "csrc/kernels/ulysses/fp6_o_permute_quant.cu",
+    "csrc/kernels/ulysses/fp6_o_permute_dequant.cu",
+    "csrc/kernels/ulysses/fp4_per_token_quant.cu",
+    "csrc/kernels/ulysses/fp4_per_token_dequant.cu",
+    "csrc/kernels/ulysses/fp4_qkv_permute_quant.cu",
+    "csrc/kernels/ulysses/fp4_qkv_permute_dequant.cu",
+    "csrc/kernels/ulysses/fp4_o_permute_quant.cu",
+    "csrc/kernels/ulysses/fp4_o_permute_dequant.cu",
+    "csrc/kernels/ulysses/fN_fused_qkv_quant.cu",
+    "csrc/kernels/ulysses/fN_fused_qkv_dequant.cu",
   ]
 
 
@@ -420,16 +450,15 @@ def _get_nvcc_version(cuda_home: str | None) -> str:
 
 
 def _get_cuda_nvcc_threads() -> int:
-  # One extension, so this thread count (`--threads=`) now applies to every family. The env name
-  # predates the merge and is kept so existing build scripts keep working.
-  raw_threads = os.getenv("CACHE_DIT_SVDQ_NVCC_THREADS", "8").strip()
+  # One extension, so this thread count (`--threads=`) applies to every kernel family.
+  raw_threads = os.getenv("CACHE_DIT_NVCC_THREADS", "8").strip()
   try:
     threads = int(raw_threads)
   except ValueError as exc:
-    raise RuntimeError("CACHE_DIT_SVDQ_NVCC_THREADS must be a positive integer.") from exc
+    raise RuntimeError("CACHE_DIT_NVCC_THREADS must be a positive integer.") from exc
 
   if threads < 1:
-    raise RuntimeError("CACHE_DIT_SVDQ_NVCC_THREADS must be a positive integer.")
+    raise RuntimeError("CACHE_DIT_NVCC_THREADS must be a positive integer.")
 
   return threads
 

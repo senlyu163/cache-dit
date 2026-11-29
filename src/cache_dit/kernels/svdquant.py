@@ -14,6 +14,14 @@ The thresholds are kernel-only measurements at ``N=K=3072`` and must be revalida
 complete ``SVDQW4A4Linear`` path before becoming the default. Until then, callers select
 ``runtime_kernel`` explicitly. Do not put this policy in the CUDA host launcher: it belongs in
 ``SVDQW4A4Linear``/config, where the full token count and rank are known.
+
+SVDQ-FP8 numerical contract
+---------------------------
+For a Linear with weight ``W[N,K]`` and smoothing ``s[K]``, the offline quantizer writes
+``W*s = L1 @ L2 + R`` and stores the E4M3 residual with a per-output-channel scale. The fused
+producer computes per-token activation scales, E4M3 codes and the BF16 LoRA-down term in one pass;
+the GEMM accumulates the E4M3 residual product and BF16 LoRA-up product in the same FP32
+accumulator. No standalone BF16 GEMM or second pass over the dense output is involved.
 """
 
 import torch
@@ -182,7 +190,7 @@ def _call_svdq_quantize_w4a4_native(
                                      dummy_rank,
                                      dtype=torch.float32,
                                      device=input.device)
-    ops_module.quantize_w4a4(
+    ops_module.svdq_quantize_w4a4(
       input,
       output,
       oscales,
@@ -199,7 +207,7 @@ def _call_svdq_quantize_w4a4_native(
     )
     return
 
-  ops_module.quantize_w4a4(
+  ops_module.svdq_quantize_w4a4(
     input,
     output,
     oscales,
@@ -271,7 +279,7 @@ def _call_svdq_gemm_w4a4(
   :returns: None. Results are written in-place to the provided output tensors.
   """
   ops_module = _get_required_ops_module()
-  ops_module.gemm_w4a4(
+  ops_module.svdq_gemm_w4a4(
     act=act,
     wgt=wgt,
     out=out,
@@ -313,7 +321,7 @@ def _call_svdq_quantize_w4a4(
 ) -> None:
   """Bridge the unified native/CuTe activation producer through one raw op."""
   ops = _get_required_ops_module()
-  ops.quantize_w4a4(
+  ops.svdq_quantize_w4a4(
     input=input,
     output=output,
     ascales=ascales,
@@ -823,7 +831,723 @@ def svdq_gemm_w4a4(
   )
 
 
+_SUPPORTED_W8A8_RANKS = (0, 32, 64, 128)
+
+
+def _call_svdq_gemm_w8a8(act: torch.Tensor, wgt: torch.Tensor, out: torch.Tensor,
+                         ascales: torch.Tensor, wscales: torch.Tensor,
+                         lora_act_in: torch.Tensor | None, lora_up: torch.Tensor | None,
+                         bias: torch.Tensor | None) -> None:
+  """Invoke the pybind W8A8 GEMM with the caller-allocated output buffer."""
+  ops = _get_required_ops_module()
+  ops.svdq_gemm_w8a8(act=act,
+                     wgt=wgt,
+                     out=out,
+                     ascales=ascales,
+                     wscales=wscales,
+                     lora_act_in=lora_act_in,
+                     lora_up=lora_up,
+                     bias=bias)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_gemm_w8a8",
+  "(Tensor act, Tensor wgt, Tensor ascales, Tensor wscales, Tensor? lora_act_in, Tensor? lora_up, "
+  "Tensor? bias) -> Tensor",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_gemm_w8a8", "CUDA")
+def _svdq_gemm_w8a8(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                    wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                    lora_up: torch.Tensor | None, bias: torch.Tensor | None) -> torch.Tensor:
+  m, _ = act.shape
+  n = wgt.shape[0]
+  out = torch.empty((m, n), dtype=torch.bfloat16, device=act.device)
+  _call_svdq_gemm_w8a8(act, wgt, out, ascales, wscales, lora_act_in, lora_up, bias)
+  return out
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_gemm_w8a8")
+def _fake_svdq_gemm_w8a8(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                         wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                         lora_up: torch.Tensor | None, bias: torch.Tensor | None) -> torch.Tensor:
+  del ascales, wscales, lora_act_in, lora_up, bias
+  return act.new_empty((act.shape[0], wgt.shape[0]), dtype=torch.bfloat16)
+
+
+def svdq_gemm_w8a8(act: torch.Tensor,
+                   wgt: torch.Tensor,
+                   ascales: torch.Tensor,
+                   wscales: torch.Tensor,
+                   lora_act_in: torch.Tensor | None = None,
+                   lora_up: torch.Tensor | None = None,
+                   bias: torch.Tensor | None = None) -> torch.Tensor:
+  """Compute the fused SVDQ-FP8 linear from E4M3 operands and a BF16 low-rank branch.
+
+  :param act: E4M3 activation codes ``[M,K]``, contiguous.
+  :param wgt: E4M3 residual codes ``[N,K]``, contiguous.
+  :param ascales: FP32 per-token activation scales ``[M]``.
+  :param wscales: FP32 per-output-channel residual scales ``[N]``.
+  :param lora_act_in: Optional BF16 LoRA-down output ``[M,R]``.
+  :param lora_up: Optional BF16 LoRA-up weight ``[N,R]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  :returns: BF16 output ``[M,N]``.
+  """
+  if act.dtype != torch.float8_e4m3fn or wgt.dtype != torch.float8_e4m3fn:
+    raise ValueError("svdq_gemm_w8a8 expects float8_e4m3fn activation and weight codes.")
+  if act.dim() != 2 or wgt.dim() != 2:
+    raise ValueError("svdq_gemm_w8a8 expects 2D activation and weight tensors.")
+  if not act.is_contiguous() or not wgt.is_contiguous():
+    raise ValueError("svdq_gemm_w8a8 expects contiguous activation and weight tensors.")
+  m, k = act.shape
+  n = wgt.shape[0]
+  if wgt.shape[1] != k:
+    raise ValueError("svdq_gemm_w8a8 inner dimensions do not match.")
+  if m % 128 != 0 or n % 128 != 0 or k % 128 != 0:
+    raise ValueError(f"svdq_gemm_w8a8 requires M/N/K multiples of 128, got {(m, n, k)}.")
+  if ascales.dtype != torch.float32 or wscales.dtype != torch.float32:
+    raise ValueError("svdq_gemm_w8a8 expects FP32 scales.")
+  if ascales.numel() != m or wscales.numel() != n:
+    raise ValueError("svdq_gemm_w8a8 scale shapes do not match the operands.")
+  if (lora_act_in is None) != (lora_up is None):
+    raise ValueError("svdq_gemm_w8a8 requires both LoRA tensors or neither.")
+  if lora_up is not None:
+    rank = lora_up.shape[1]
+    if rank not in _SUPPORTED_W8A8_RANKS or rank == 0:
+      raise ValueError(f"svdq_gemm_w8a8 supports rank 32/64/128, got {rank}.")
+    if lora_act_in.dtype != torch.bfloat16 or lora_up.dtype != torch.bfloat16:
+      raise ValueError("svdq_gemm_w8a8 expects BF16 LoRA tensors.")
+    if tuple(lora_act_in.shape) != (m, rank) or tuple(lora_up.shape) != (n, rank):
+      raise ValueError("svdq_gemm_w8a8 LoRA shapes do not match the operands.")
+    if not lora_act_in.is_contiguous() or not lora_up.is_contiguous():
+      raise ValueError("svdq_gemm_w8a8 expects contiguous LoRA tensors.")
+  if bias is not None and (bias.dtype != torch.bfloat16 or bias.numel() != n):
+    raise ValueError("svdq_gemm_w8a8 expects a BF16 bias of length N.")
+  return torch.ops.cache_dit_cuda_ops.svdq_gemm_w8a8(act=act,
+                                                     wgt=wgt,
+                                                     ascales=ascales,
+                                                     wscales=wscales,
+                                                     lora_act_in=lora_act_in,
+                                                     lora_up=lora_up,
+                                                     bias=bias)
+
+
+def _call_svdq_quantize_w8a8(input: torch.Tensor, output: torch.Tensor, ascales: torch.Tensor,
+                             lora_down: torch.Tensor | None, lora_act: torch.Tensor | None,
+                             smooth: torch.Tensor) -> None:
+  """Invoke the pybind fused producer with caller-allocated outputs."""
+  ops = _get_required_ops_module()
+  ops.svdq_quantize_w8a8(input=input,
+                         output=output,
+                         ascales=ascales,
+                         lora_down=lora_down,
+                         lora_act=lora_act,
+                         smooth=smooth)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_quantize_w8a8",
+  "(Tensor input, Tensor smooth, Tensor? lora_down) -> (Tensor output, Tensor ascales, "
+  "Tensor lora_act)",
+)
+
+
+def _w8a8_padded_rows(rows: int) -> int:
+  return (rows + 127) // 128 * 128
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_quantize_w8a8", "CUDA")
+def _svdq_quantize_w8a8(
+    input: torch.Tensor, smooth: torch.Tensor,
+    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  rows, channels = input.shape
+  rows_pad = _w8a8_padded_rows(rows)
+  rank = 0 if lora_down is None else lora_down.shape[0]
+  padded = input.contiguous()
+  if rows_pad != rows:
+    padded = torch.nn.functional.pad(padded, (0, 0, 0, rows_pad - rows))
+  output = torch.empty((rows_pad, channels), dtype=torch.float8_e4m3fn, device=input.device)
+  ascales = torch.empty(rows_pad, dtype=torch.float32, device=input.device)
+  lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input.device)
+  _call_svdq_quantize_w8a8(padded, output, ascales, lora_down, lora_act if rank else None, smooth)
+  return output, ascales, lora_act
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_quantize_w8a8")
+def _fake_svdq_quantize_w8a8(
+    input: torch.Tensor, smooth: torch.Tensor,
+    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  del smooth
+  rows, channels = input.shape
+  rows_pad = _w8a8_padded_rows(rows)
+  rank = 0 if lora_down is None else lora_down.shape[0]
+  return (input.new_empty((rows_pad, channels),
+                          dtype=torch.float8_e4m3fn), input.new_empty(rows_pad,
+                                                                      dtype=torch.float32),
+          input.new_empty((rows_pad, rank), dtype=torch.bfloat16))
+
+
+def svdq_quantize_w8a8(
+    input: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None = None,
+    pad_rows: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+  """Quantize an activation and compute the LoRA-down term in one fused kernel.
+
+  :param input: BF16 activation ``[M,K]``.
+  :param smooth: BF16 per-input-channel divisor ``[K]``.
+  :param lora_down: Optional BF16 ``[R,K]`` down projection, already divided by ``smooth``.
+  :param pad_rows: If `True`, return the 128-aligned padded outputs required by `svdq_gemm_w8a8`;
+    otherwise slice rows back to M. Use `True` when composing producer and GEMM with ragged M.
+  :returns: ``(qact e4m3, ascales fp32, lora_act bf16 or None)`` with M or padded rows.
+  """
+  if input.dtype != torch.bfloat16 or input.dim() != 2:
+    raise ValueError("svdq_quantize_w8a8 expects a 2D BF16 activation.")
+  if smooth.dtype != torch.bfloat16 or smooth.numel() != input.shape[1]:
+    raise ValueError("svdq_quantize_w8a8 expects a BF16 smooth vector of length K.")
+  if input.shape[1] % 64 != 0:
+    raise ValueError(f"svdq_quantize_w8a8 requires K divisible by 64, got {input.shape[1]}.")
+  if lora_down is not None:
+    if lora_down.dtype != torch.bfloat16 or lora_down.dim() != 2:
+      raise ValueError("svdq_quantize_w8a8 expects a 2D BF16 lora_down.")
+    if lora_down.shape[0] not in _SUPPORTED_W8A8_RANKS or lora_down.shape[0] == 0:
+      raise ValueError(f"svdq_quantize_w8a8 supports rank 32/64/128, got {lora_down.shape[0]}.")
+    if lora_down.shape[1] != input.shape[1] or not lora_down.is_contiguous():
+      raise ValueError("svdq_quantize_w8a8 expects a contiguous lora_down of shape [R,K].")
+  rows = input.shape[0]
+  if rows == 0:
+    rank = 0 if lora_down is None else lora_down.shape[0]
+    return (input.new_empty((0, input.shape[1]), dtype=torch.float8_e4m3fn),
+            input.new_empty(0, dtype=torch.float32), input.new_empty(
+              (0, rank), dtype=torch.bfloat16) if rank else None)
+  output, ascales, lora_act = torch.ops.cache_dit_cuda_ops.svdq_quantize_w8a8(input=input,
+                                                                              smooth=smooth,
+                                                                              lora_down=lora_down)
+  if pad_rows:
+    return output, ascales, (lora_act if lora_down is not None else None)
+  return output[:rows], ascales[:rows], (lora_act[:rows] if lora_down is not None else None)
+
+
+def _call_svdq_gemm_w4a8(act: torch.Tensor, wgt: torch.Tensor, out: torch.Tensor,
+                         ascales: torch.Tensor, wscales: torch.Tensor,
+                         lora_act_in: torch.Tensor | None, lora_up: torch.Tensor | None,
+                         bias: torch.Tensor | None) -> None:
+  """Invoke the pybind W4A8 GEMM with a caller-allocated BF16 output."""
+  ops = _get_required_ops_module()
+  ops.svdq_gemm_w4a8(act=act,
+                     wgt=wgt,
+                     out=out,
+                     ascales=ascales,
+                     wscales=wscales,
+                     lora_act_in=lora_act_in,
+                     lora_up=lora_up,
+                     bias=bias)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_gemm_w4a8",
+  "(Tensor act, Tensor wgt, Tensor ascales, Tensor wscales, Tensor? lora_act_in, Tensor? lora_up, "
+  "Tensor? bias) -> Tensor",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_gemm_w4a8", "CUDA")
+def _svdq_gemm_w4a8(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                    wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                    lora_up: torch.Tensor | None, bias: torch.Tensor | None) -> torch.Tensor:
+  out = torch.empty((act.shape[0], wgt.shape[0]), dtype=torch.bfloat16, device=act.device)
+  _call_svdq_gemm_w4a8(act, wgt, out, ascales, wscales, lora_act_in, lora_up, bias)
+  return out
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_gemm_w4a8")
+def _fake_svdq_gemm_w4a8(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                         wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                         lora_up: torch.Tensor | None, bias: torch.Tensor | None) -> torch.Tensor:
+  del ascales, wscales, lora_act_in, lora_up, bias
+  return act.new_empty((act.shape[0], wgt.shape[0]), dtype=torch.bfloat16)
+
+
+def svdq_gemm_w4a8(act: torch.Tensor,
+                   wgt: torch.Tensor,
+                   ascales: torch.Tensor,
+                   wscales: torch.Tensor,
+                   lora_act_in: torch.Tensor | None = None,
+                   lora_up: torch.Tensor | None = None,
+                   bias: torch.Tensor | None = None) -> torch.Tensor:
+  """Compute a fused W4A8 linear from E4M3 activation and packed E2M1 residual codes.
+
+  :param act: E4M3 activation codes ``[M,K]``, contiguous.
+  :param wgt: Packed E2M1 codes ``[N,K/2]`` uint8, even-k in the low nibble.
+  :param ascales: FP32 per-token activation scales ``[M]``.
+  :param wscales: FP32 per-output-channel residual scales ``[N]``.
+  :param lora_act_in: Optional BF16 LoRA-down output ``[M,R]``.
+  :param lora_up: Optional BF16 LoRA-up weight ``[N,R]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  :returns: BF16 output ``[M,N]``.
+  """
+  if act.dtype != torch.float8_e4m3fn or wgt.dtype != torch.uint8:
+    raise ValueError("svdq_gemm_w4a8 expects E4M3 activation and uint8 packed E2M1 weights.")
+  if act.dim() != 2 or wgt.dim() != 2:
+    raise ValueError("svdq_gemm_w4a8 expects 2D activation and packed weight tensors.")
+  if not act.is_contiguous() or not wgt.is_contiguous():
+    raise ValueError("svdq_gemm_w4a8 expects contiguous activation and weight tensors.")
+  m, k = act.shape
+  n = wgt.shape[0]
+  if wgt.shape[1] * 2 != k:
+    raise ValueError("svdq_gemm_w4a8 requires wgt.shape == [N,K/2].")
+  if m % 128 != 0 or n % 128 != 0 or k % 128 != 0:
+    raise ValueError(f"svdq_gemm_w4a8 requires M/N/K multiples of 128, got {(m, n, k)}.")
+  if ascales.dtype != torch.float32 or wscales.dtype != torch.float32:
+    raise ValueError("svdq_gemm_w4a8 expects FP32 scales.")
+  if ascales.numel() != m or wscales.numel() != n:
+    raise ValueError("svdq_gemm_w4a8 scale shapes do not match the operands.")
+  if (lora_act_in is None) != (lora_up is None):
+    raise ValueError("svdq_gemm_w4a8 requires both LoRA tensors or neither.")
+  if lora_up is not None:
+    rank = lora_up.shape[1]
+    if rank not in _SUPPORTED_W8A8_RANKS or rank == 0:
+      raise ValueError(f"svdq_gemm_w4a8 supports rank 32/64/128, got {rank}.")
+    if lora_act_in.dtype != torch.bfloat16 or lora_up.dtype != torch.bfloat16:
+      raise ValueError("svdq_gemm_w4a8 expects BF16 LoRA tensors.")
+    if tuple(lora_act_in.shape) != (m, rank) or tuple(lora_up.shape) != (n, rank):
+      raise ValueError("svdq_gemm_w4a8 LoRA shapes do not match the operands.")
+    if not lora_act_in.is_contiguous() or not lora_up.is_contiguous():
+      raise ValueError("svdq_gemm_w4a8 expects contiguous LoRA tensors.")
+  if bias is not None and (bias.dtype != torch.bfloat16 or bias.numel() != n):
+    raise ValueError("svdq_gemm_w4a8 expects a BF16 bias of length N.")
+  return torch.ops.cache_dit_cuda_ops.svdq_gemm_w4a8(act=act,
+                                                     wgt=wgt,
+                                                     ascales=ascales,
+                                                     wscales=wscales,
+                                                     lora_act_in=lora_act_in,
+                                                     lora_up=lora_up,
+                                                     bias=bias)
+
+
+def _call_svdq_quantize_w4a8(input: torch.Tensor, output: torch.Tensor, ascales: torch.Tensor,
+                             lora_down: torch.Tensor | None, lora_act: torch.Tensor | None,
+                             smooth: torch.Tensor) -> None:
+  """Invoke the W4A8 alias of the shared FP8 activation and LoRA-down producer."""
+  ops = _get_required_ops_module()
+  ops.svdq_quantize_w4a8(input=input,
+                         output=output,
+                         ascales=ascales,
+                         lora_down=lora_down,
+                         lora_act=lora_act,
+                         smooth=smooth)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_quantize_w4a8",
+  "(Tensor input, Tensor smooth, Tensor? lora_down) -> (Tensor output, Tensor ascales, "
+  "Tensor lora_act)",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_quantize_w4a8", "CUDA")
+def _svdq_quantize_w4a8(
+    input: torch.Tensor, smooth: torch.Tensor,
+    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  rows, channels = input.shape
+  rows_pad = _w8a8_padded_rows(rows)
+  rank = 0 if lora_down is None else lora_down.shape[0]
+  padded = input.contiguous()
+  if rows_pad != rows:
+    padded = torch.nn.functional.pad(padded, (0, 0, 0, rows_pad - rows))
+  output = torch.empty((rows_pad, channels), dtype=torch.float8_e4m3fn, device=input.device)
+  ascales = torch.empty(rows_pad, dtype=torch.float32, device=input.device)
+  lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input.device)
+  _call_svdq_quantize_w4a8(padded, output, ascales, lora_down, lora_act if rank else None, smooth)
+  return output, ascales, lora_act
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_quantize_w4a8")
+def _fake_svdq_quantize_w4a8(
+    input: torch.Tensor, smooth: torch.Tensor,
+    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  return _fake_svdq_quantize_w8a8(input, smooth, lora_down)
+
+
+def svdq_quantize_w4a8(
+    input: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None = None,
+    pad_rows: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+  """Produce the W4A8 activation and LoRA-down tensors using the shared W8A8 producer.
+
+  :param input: BF16 activation ``[M,K]``.
+  :param smooth: BF16 per-input-channel divisor ``[K]``.
+  :param lora_down: Optional BF16 ``[R,K]`` down projection, already divided by ``smooth``.
+  :param pad_rows: Return 128-aligned outputs for the GEMM instead of slicing back to M.
+  :returns: ``(qact e4m3, ascales fp32, lora_act bf16 or None)``.
+  """
+  if input.dtype != torch.bfloat16 or input.dim() != 2:
+    raise ValueError("svdq_quantize_w4a8 expects a 2D BF16 activation.")
+  if smooth.dtype != torch.bfloat16 or smooth.numel() != input.shape[1]:
+    raise ValueError("svdq_quantize_w4a8 expects a BF16 smooth vector of length K.")
+  if input.shape[1] % 64 != 0:
+    raise ValueError(f"svdq_quantize_w4a8 requires K divisible by 64, got {input.shape[1]}.")
+  if lora_down is not None:
+    if lora_down.dtype != torch.bfloat16 or lora_down.dim() != 2:
+      raise ValueError("svdq_quantize_w4a8 expects a 2D BF16 lora_down.")
+    if lora_down.shape[0] not in _SUPPORTED_W8A8_RANKS or lora_down.shape[0] == 0:
+      raise ValueError(f"svdq_quantize_w4a8 supports rank 32/64/128, got {lora_down.shape[0]}.")
+    if lora_down.shape[1] != input.shape[1] or not lora_down.is_contiguous():
+      raise ValueError("svdq_quantize_w4a8 expects a contiguous lora_down of shape [R,K].")
+  rows = input.shape[0]
+  if rows == 0:
+    rank = 0 if lora_down is None else lora_down.shape[0]
+    return (input.new_empty((0, input.shape[1]), dtype=torch.float8_e4m3fn),
+            input.new_empty(0, dtype=torch.float32), input.new_empty(
+              (0, rank), dtype=torch.bfloat16) if rank else None)
+  output, ascales, lora_act = torch.ops.cache_dit_cuda_ops.svdq_quantize_w4a8(input=input,
+                                                                              smooth=smooth,
+                                                                              lora_down=lora_down)
+  if pad_rows:
+    return output, ascales, (lora_act if lora_down is not None else None)
+  return output[:rows], ascales[:rows], (lora_act[:rows] if lora_down is not None else None)
+
+
+_SUPPORTED_W6A6_RANKS = (0, 32, 64, 128)
+
+
+def _call_svdq_gemm_w6a6(act: torch.Tensor, wgt: torch.Tensor, out: torch.Tensor,
+                         ascales: torch.Tensor | None, wscales: torch.Tensor | None,
+                         asf: torch.Tensor, wsf: torch.Tensor, lora_act_in: torch.Tensor | None,
+                         lora_up: torch.Tensor | None, bias: torch.Tensor | None) -> None:
+  """Invoke the pybind W6A6 GEMM with the caller-allocated output buffer."""
+  ops = _get_required_ops_module()
+  ops.svdq_gemm_w6a6(act=act,
+                     wgt=wgt,
+                     out=out,
+                     ascales=ascales,
+                     wscales=wscales,
+                     asf=asf,
+                     wsf=wsf,
+                     lora_act_in=lora_act_in,
+                     lora_up=lora_up,
+                     bias=bias)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_gemm_w6a6",
+  "(Tensor act, Tensor wgt, Tensor? ascales, Tensor? wscales, Tensor asf, Tensor wsf, "
+  "Tensor? lora_act_in, Tensor? lora_up, Tensor? bias) -> Tensor",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_gemm_w6a6", "CUDA")
+def _svdq_gemm_w6a6(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor | None,
+                    wscales: torch.Tensor | None, asf: torch.Tensor, wsf: torch.Tensor,
+                    lora_act_in: torch.Tensor | None, lora_up: torch.Tensor | None,
+                    bias: torch.Tensor | None) -> torch.Tensor:
+  m, _ = act.shape
+  n = wgt.shape[0]
+  out = torch.empty((m, n), dtype=torch.bfloat16, device=act.device)
+  _call_svdq_gemm_w6a6(act, wgt, out, ascales, wscales, asf, wsf, lora_act_in, lora_up, bias)
+  return out
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_gemm_w6a6")
+def _fake_svdq_gemm_w6a6(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor | None,
+                         wscales: torch.Tensor | None, asf: torch.Tensor, wsf: torch.Tensor,
+                         lora_act_in: torch.Tensor | None, lora_up: torch.Tensor | None,
+                         bias: torch.Tensor | None) -> torch.Tensor:
+  del ascales, wscales, asf, wsf, lora_act_in, lora_up, bias
+  return act.new_empty((act.shape[0], wgt.shape[0]), dtype=torch.bfloat16)
+
+
+def svdq_gemm_w6a6(act: torch.Tensor,
+                   wgt: torch.Tensor,
+                   asf: torch.Tensor,
+                   wsf: torch.Tensor,
+                   ascales: torch.Tensor | None = None,
+                   wscales: torch.Tensor | None = None,
+                   lora_act_in: torch.Tensor | None = None,
+                   lora_up: torch.Tensor | None = None,
+                   bias: torch.Tensor | None = None) -> torch.Tensor:
+  """Compute the fused SVDQ-W6A6 linear from packed E2M3 operands and a BF16 low-rank branch.
+
+  The 32-wide UE8M0 micro-scales are consumed inside the block-scaled MMA, so they are required
+  inputs rather than an epilogue factor. ``ascales``/``wscales`` remain optional FP32 second-level
+  scales that are applied once, after the reduction.
+
+  :param act: Packed E2M3 activation codes ``[M, K*3/4]`` uint8, contiguous.
+  :param wgt: Packed E2M3 residual codes ``[N, K*3/4]`` uint8, contiguous.
+  :param asf: UE8M0 activation micro-scales ``[M, K/32]`` uint8.
+  :param wsf: UE8M0 weight micro-scales ``[N, K/32]`` uint8.
+  :param ascales: Optional FP32 per-token activation scales ``[M]``.
+  :param wscales: Optional FP32 per-output-channel residual scales ``[N]``.
+  :param lora_act_in: Optional BF16 LoRA-down output ``[M,R]``.
+  :param lora_up: Optional BF16 LoRA-up weight ``[N,R]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  :returns: BF16 output ``[M,N]``.
+  """
+  if act.dtype != torch.uint8 or wgt.dtype != torch.uint8:
+    raise ValueError("svdq_gemm_w6a6 expects uint8 packed E2M3 activation and weight codes.")
+  if act.dim() != 2 or wgt.dim() != 2:
+    raise ValueError("svdq_gemm_w6a6 expects 2D activation and weight tensors.")
+  if not act.is_contiguous() or not wgt.is_contiguous():
+    raise ValueError("svdq_gemm_w6a6 expects contiguous activation and weight tensors.")
+  m, packed_k = act.shape
+  n = wgt.shape[0]
+  if packed_k % 3 != 0:
+    raise ValueError("svdq_gemm_w6a6 expects a packed activation of shape [M, K*3/4].")
+  k = packed_k // 3 * 4
+  if wgt.shape[1] != packed_k:
+    raise ValueError("svdq_gemm_w6a6 inner dimensions do not match.")
+  if m % 128 != 0 or n % 128 != 0 or k % 128 != 0:
+    raise ValueError(f"svdq_gemm_w6a6 requires M/N/K multiples of 128, got {(m, n, k)}.")
+  if asf.dtype != torch.uint8 or wsf.dtype != torch.uint8:
+    raise ValueError("svdq_gemm_w6a6 expects uint8 UE8M0 micro-scale rows.")
+  if tuple(asf.shape) != (m, k // 32) or tuple(wsf.shape) != (n, k // 32):
+    raise ValueError("svdq_gemm_w6a6 micro-scale rows must be [rows, K/32].")
+  if not asf.is_contiguous() or not wsf.is_contiguous():
+    raise ValueError("svdq_gemm_w6a6 expects contiguous micro-scale rows.")
+  for name, scale, extent in (("ascales", ascales, m), ("wscales", wscales, n)):
+    if scale is not None:
+      if scale.dtype != torch.float32 or scale.numel() != extent:
+        raise ValueError(f"svdq_gemm_w6a6 expects a FP32 {name} of length {extent}.")
+  if (lora_act_in is None) != (lora_up is None):
+    raise ValueError("svdq_gemm_w6a6 requires both LoRA tensors or neither.")
+  if lora_up is not None:
+    rank = lora_up.shape[1]
+    if rank not in _SUPPORTED_W6A6_RANKS or rank == 0:
+      raise ValueError(f"svdq_gemm_w6a6 supports rank 32/64/128, got {rank}.")
+    if lora_act_in.dtype != torch.bfloat16 or lora_up.dtype != torch.bfloat16:
+      raise ValueError("svdq_gemm_w6a6 expects BF16 LoRA tensors.")
+    if tuple(lora_act_in.shape) != (m, rank) or tuple(lora_up.shape) != (n, rank):
+      raise ValueError("svdq_gemm_w6a6 LoRA shapes do not match the operands.")
+    if not lora_act_in.is_contiguous() or not lora_up.is_contiguous():
+      raise ValueError("svdq_gemm_w6a6 expects contiguous LoRA tensors.")
+  if bias is not None and (bias.dtype != torch.bfloat16 or bias.numel() != n):
+    raise ValueError("svdq_gemm_w6a6 expects a BF16 bias of length N.")
+  return torch.ops.cache_dit_cuda_ops.svdq_gemm_w6a6(act=act,
+                                                     wgt=wgt,
+                                                     ascales=ascales,
+                                                     wscales=wscales,
+                                                     asf=asf,
+                                                     wsf=wsf,
+                                                     lora_act_in=lora_act_in,
+                                                     lora_up=lora_up,
+                                                     bias=bias)
+
+
+def _call_svdq_quantize_w6a6(input: torch.Tensor, output: torch.Tensor, asf: torch.Tensor,
+                             lora_down: torch.Tensor | None, lora_act: torch.Tensor | None,
+                             smooth: torch.Tensor) -> None:
+  """Invoke the pybind W6A6 producer with caller-allocated outputs."""
+  ops = _get_required_ops_module()
+  ops.svdq_quantize_w6a6(input=input,
+                         output=output,
+                         asf=asf,
+                         lora_down=lora_down,
+                         lora_act=lora_act,
+                         smooth=smooth)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_quantize_w6a6",
+  "(Tensor input, Tensor smooth, Tensor? lora_down) -> (Tensor output, Tensor asf, "
+  "Tensor lora_act)",
+)
+
+
+def _w6a6_padded_rows(rows: int) -> int:
+  return (rows + 127) // 128 * 128
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_quantize_w6a6", "CUDA")
+def _svdq_quantize_w6a6(
+    input: torch.Tensor, smooth: torch.Tensor,
+    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  rows, channels = input.shape
+  rows_pad = _w6a6_padded_rows(rows)
+  rank = 0 if lora_down is None else lora_down.shape[0]
+  padded = input.contiguous()
+  if rows_pad != rows:
+    padded = torch.nn.functional.pad(padded, (0, 0, 0, rows_pad - rows))
+  output = torch.empty((rows_pad, channels * 3 // 4), dtype=torch.uint8, device=input.device)
+  asf = torch.empty((rows_pad, channels // 32), dtype=torch.uint8, device=input.device)
+  lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input.device)
+  _call_svdq_quantize_w6a6(padded, output, asf, lora_down, lora_act if rank else None, smooth)
+  return output, asf, lora_act
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_quantize_w6a6")
+def _fake_svdq_quantize_w6a6(
+    input: torch.Tensor, smooth: torch.Tensor,
+    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  del smooth
+  rows, channels = input.shape
+  rows_pad = _w6a6_padded_rows(rows)
+  rank = 0 if lora_down is None else lora_down.shape[0]
+  return (input.new_empty((rows_pad, channels * 3 // 4), dtype=torch.uint8),
+          input.new_empty((rows_pad, channels // 32),
+                          dtype=torch.uint8), input.new_empty((rows_pad, rank),
+                                                              dtype=torch.bfloat16))
+
+
+def svdq_quantize_w6a6(
+    input: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None = None,
+    pad_rows: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+  """Quantize an activation to packed E2M3 and compute the LoRA-down term in one fused kernel.
+
+  Each 32-channel group of a row gets its own UE8M0 exponent derived from the group amax, so the
+  returned ``asf`` row is what the block-scaled GEMM consumes directly.
+
+  :param input: BF16 activation ``[M,K]``.
+  :param smooth: BF16 per-input-channel divisor ``[K]``.
+  :param lora_down: Optional BF16 ``[R,K]`` down projection, already divided by ``smooth``.
+  :param pad_rows: If `True`, return the 128-aligned padded outputs required by `svdq_gemm_w6a6`;
+    otherwise slice rows back to M. Use `True` when composing producer and GEMM with ragged M.
+  :returns: ``(qact uint8 packed, asf uint8 UE8M0, lora_act bf16 or None)`` with M or padded rows.
+  """
+  if input.dtype != torch.bfloat16 or input.dim() != 2:
+    raise ValueError("svdq_quantize_w6a6 expects a 2D BF16 activation.")
+  if smooth.dtype != torch.bfloat16 or smooth.numel() != input.shape[1]:
+    raise ValueError("svdq_quantize_w6a6 expects a BF16 smooth vector of length K.")
+  if input.shape[1] % 128 != 0:
+    raise ValueError(f"svdq_quantize_w6a6 requires K divisible by 128, got {input.shape[1]}.")
+  if lora_down is not None:
+    if lora_down.dtype != torch.bfloat16 or lora_down.dim() != 2:
+      raise ValueError("svdq_quantize_w6a6 expects a 2D BF16 lora_down.")
+    if lora_down.shape[0] not in _SUPPORTED_W6A6_RANKS or lora_down.shape[0] == 0:
+      raise ValueError(f"svdq_quantize_w6a6 supports rank 32/64/128, got {lora_down.shape[0]}.")
+    if lora_down.shape[1] != input.shape[1] or not lora_down.is_contiguous():
+      raise ValueError("svdq_quantize_w6a6 expects a contiguous lora_down of shape [R,K].")
+  rows = input.shape[0]
+  if rows == 0:
+    rank = 0 if lora_down is None else lora_down.shape[0]
+    k = input.shape[1]
+    return (input.new_empty(
+      (0, k * 3 // 4), dtype=torch.uint8), input.new_empty(
+        (0, k // 32), dtype=torch.uint8), input.new_empty(
+          (0, rank), dtype=torch.bfloat16) if rank else None)
+  output, asf, lora_act = torch.ops.cache_dit_cuda_ops.svdq_quantize_w6a6(input=input,
+                                                                          smooth=smooth,
+                                                                          lora_down=lora_down)
+  if pad_rows:
+    return output, asf, (lora_act if lora_down is not None else None)
+  return output[:rows], asf[:rows], (lora_act[:rows] if lora_down is not None else None)
+
+
+def _wNa4_logical_k(wgt_lo: torch.Tensor, bits: int) -> int:
+  return wgt_lo.shape[1] * 4 if bits == 3 else wgt_lo.shape[1] * 8 // bits
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_expand_wna4",
+  "(Tensor wgt_lo, Tensor? wgt_hi, int bits, Tensor? wgt_micro, int inner_group) -> Tensor")
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_expand_wna4", "CUDA")
+def _svdq_expand_wna4(wgt_lo: torch.Tensor, wgt_hi: torch.Tensor | None, bits: int,
+                      wgt_micro: torch.Tensor | None, inner_group: int) -> torch.Tensor:
+  k = _wNa4_logical_k(wgt_lo, bits)
+  out = torch.empty((wgt_lo.shape[0], k // 2), dtype=torch.int8, device=wgt_lo.device)
+  _get_required_ops_module().svdq_expand_wna4(wgt_lo=wgt_lo,
+                                              wgt_hi=wgt_hi,
+                                              out=out,
+                                              bits=bits,
+                                              K=k,
+                                              wgt_micro=wgt_micro,
+                                              inner_group=inner_group)
+  return out
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_expand_wna4")
+def _fake_svdq_expand_wna4(wgt_lo: torch.Tensor, wgt_hi: torch.Tensor | None, bits: int,
+                           wgt_micro: torch.Tensor | None, inner_group: int) -> torch.Tensor:
+  del wgt_hi, wgt_micro, inner_group
+  k = _wNa4_logical_k(wgt_lo, bits)
+  return wgt_lo.new_empty((wgt_lo.shape[0], k // 2), dtype=torch.int8)
+
+
+def expand_wna4(wgt_lo: torch.Tensor,
+                wgt_hi: torch.Tensor | None,
+                bits: int,
+                wgt_micro: torch.Tensor | None = None,
+                inner_group: int = 4) -> torch.Tensor:
+  """Expand packed W1/W2/W3 weights into standard packed E2M1 bytes."""
+  if bits not in (1, 2, 3) or (bits == 3 and wgt_hi is None):
+    raise ValueError("W1/W2 need no high plane; W3 requires its sign plane.")
+  if inner_group not in (2, 4):
+    raise ValueError(f"inner_group must be 2 or 4, got {inner_group}.")
+  if bits == 3 and inner_group != 4:
+    raise ValueError("W3 uses a fixed per-8 table selector; inner_group must be 4.")
+  if wgt_lo.dim() != 2 or wgt_lo.dtype != torch.uint8 or not wgt_lo.is_contiguous():
+    raise ValueError("wgt_lo must be a contiguous 2D uint8 tensor.")
+  if wgt_hi is not None and (wgt_hi.dim() != 2 or wgt_hi.dtype != torch.uint8):
+    raise ValueError("wgt_hi must be a 2D uint8 tensor.")
+  if wgt_micro is not None and (wgt_micro.dim() != 2 or wgt_micro.dtype != torch.uint8):
+    raise ValueError("wgt_micro must be a 2D uint8 tensor.")
+  k = _wNa4_logical_k(wgt_lo, bits)
+  if k % 8:
+    raise ValueError("Packed W1/W2/W3 requires a multiple-of-8 K extent.")
+  if wgt_micro is not None:
+    micro_stride = 64 if bits == 3 else 4 * inner_group
+    if wgt_micro.shape[1] * micro_stride < k:
+      raise ValueError(f"wgt_micro row must cover at least {k // micro_stride} bytes.")
+  return torch.ops.cache_dit_cuda_ops.svdq_expand_wna4(wgt_lo=wgt_lo,
+                                                       wgt_hi=wgt_hi,
+                                                       bits=bits,
+                                                       wgt_micro=wgt_micro,
+                                                       inner_group=inner_group)
+
+
+def svdq_gemm_wna4(act: torch.Tensor,
+                   wgt_lo: torch.Tensor,
+                   wgt_hi: torch.Tensor | None,
+                   ascales: torch.Tensor,
+                   wscales: torch.Tensor,
+                   lora_act_in: torch.Tensor | None = None,
+                   lora_up: torch.Tensor | None = None,
+                   bias: torch.Tensor | None = None,
+                   wcscales: torch.Tensor | None = None,
+                   wgt_micro: torch.Tensor | None = None,
+                   inner_group: int = 4,
+                   *,
+                   alpha: float = 1.0,
+                   bits: int = 2) -> torch.Tensor:
+  """Run the packed W1/W2/W3 FP4 GEMM with on-chip weight expansion."""
+  if bits not in (1, 2, 3):
+    raise ValueError(f"bits must be 1, 2 or 3, got {bits}.")
+  if inner_group not in (2, 4):
+    raise ValueError(f"inner_group must be 2 or 4, got {inner_group}.")
+  if bits == 3 and inner_group != 4:
+    raise ValueError("W3 uses a fixed per-8 table selector; inner_group must be 4.")
+  out = torch.empty((act.shape[0], wgt_lo.shape[0]), dtype=torch.bfloat16, device=act.device)
+  _get_required_ops_module().svdq_gemm_wna4(act=act,
+                                            wgt_lo=wgt_lo,
+                                            wgt_hi=wgt_hi,
+                                            out=out,
+                                            ascales=ascales,
+                                            wscales=wscales,
+                                            lora_act_in=lora_act_in,
+                                            lora_up=lora_up,
+                                            bias=bias,
+                                            wcscales=wcscales,
+                                            alpha=alpha,
+                                            K=act.shape[1] * 2,
+                                            bits=bits,
+                                            wgt_micro=wgt_micro,
+                                            inner_group=inner_group)
+  return out
+
+
 __all__ = [
   "svdq_gemm_w4a4",
   "svdq_quantize_w4a4",
+  "svdq_gemm_w8a8",
+  "svdq_quantize_w8a8",
+  "svdq_gemm_w4a8",
+  "svdq_quantize_w4a8",
+  "svdq_gemm_w6a6",
+  "svdq_quantize_w6a6",
+  "svdq_gemm_wna4",
 ]

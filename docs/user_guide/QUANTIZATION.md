@@ -23,7 +23,28 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 |<span style="color:#c77dff;">svdq_nvfp4_r{32...}</span>|post-training <span style="color:green;">SVDQuant (W4A4)</span> with NVFP4 packed weights/activations, calibration, and checkpoint serialization. Defaults to <span style="color:#c77dff;">runtime_kernel="native"</span>; <span style="color:#c77dff;">cute</span> is an explicit opt-in validation path.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
 |<span style="color:#c77dff;">svdq_int4_r{32...}_dq</span>|quantize weights and activations to int4 with <span style="color:green;">SVDQuant dynamic quantization (W4A4)</span> without any calibration. Defaults to the native W4A4 GEMM.|<span style="color:#c77dff;">>=sm89</span>, Ada or newer, excluded Hopper (NO INT4 MMA; the unified `_C_ops` floor)|
 |<span style="color:#c77dff;">svdq_nvfp4_r{32...}_dq</span>|quantize weights and activations to NVFP4 with <span style="color:green;">SVDQuant dynamic quantization (W4A4)</span> without any calibration. Defaults to <span style="color:#c77dff;">runtime_kernel="native"</span>; <span style="color:#c77dff;">cute</span> is an explicit opt-in validation path.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
+|<span style="color:#c77dff;">svdq_fp8_r{32\|64\|128}[_dq]</span>|<span style="color:green;">SVDQuant-FP8 (W8A8)</span>: an E4M3 residual with a fused BF16 low-rank branch for layers that need better accuracy than plain FP8 per-row. Supports DQ/PTQ and checkpoint save/load through <span style="color:#c77dff;">serialize_to</span> and <span style="color:#c77dff;">cache_dit.load</span>.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
+|<span style="color:#c77dff;">svdq_w4a8_r{32\|64\|128}[_dq]</span>|<span style="color:green;">SVDQuant W4A8</span>: E4M3 activations plus packed E2M1 residual weights, with the BF16 low-rank branch fused into the same kernel. Halves residual-weight storage versus W8A8 and supports DQ/PTQ/checkpoint; evaluate accuracy on the target model.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
+|<span style="color:#c77dff;">svdq_fp6_r{32\|64\|128}[_dq]</span>|(alias <span style="color:#c77dff;">svdq_w6a6_*</span>) <span style="color:green;">SVDQuant W6A6</span>: packed E2M3 activations and residual weights with one UE8M0 micro-scale per 32 K elements on both sides, consumed by the MX block-scaled `mxf8f6f4` MMA. Three mantissa bits keep E4M3-level resolution while weights shrink 25% versus W8A8; FLUX.1-dev at 1024x1024 measures 26.58 dB / 0.950 against bf16 versus 21.54 dB / 0.913 for W8A8 (28 steps, RTX PRO 5000). Supports DQ/PTQ/checkpoint and `torch.compile`.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
+|<span style="color:#c77dff;">svdq_w{1\|2\|3}a4_r{rank}[_dq]</span>|<span style="color:green;">SVDQuant packed W1A4/W2A4/W3A4</span>: E2M1 activations with 1/2/3-bit residual-weight storage and W4A4 compute. W1/W2 accept ranks 0/32/64/128/256/512 and default to the three-stage per-4 codec because their two-stage codebooks are not accurate enough; W3's 3-bit codebook is inherently more accurate, so W3 keeps ranks 0/32/64/128 and defaults to the standard two-stage NVFP4 codec, with an optional per-8 one-bit table selector. W2 targets minimum persistent weight memory, W3 trades memory for accuracy, and W1 is an experimental sign-only tier. Supports DQ/PTQ/checkpoint and compile.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
 
+
+### Command Line
+
+The `cache_dit.generate` CLI takes two `key=value` lists; any `--quantize-params` key other than `text_encoder` turns on transformer quantization:
+
+| Option | Meaning |
+|:---|:---|
+| `--quantize-params "k=v,k=v"` | Generic options: `quant_type` (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text_encoder` (a text encoder type, or `true` to reuse `quant_type`; quantizes only the text encoder when it is the only key), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
+| `--svdq-params "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). The layerwise keys inherit `--layerwise-*` when omitted. |
+
+```bash
+python3 -m cache_dit.generate flux --quantize-params quant_type=float8_per_row --compile
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r64_dq \
+  --svdq-params smooth_strategy=few_shot --compile
+python3 -m cache_dit.generate flux \
+  --quantize-params quant_type=float8_per_row,backend=cache_dit,exclude_layers=adaln_proj+norm_out
+```
 
 ## Quantization Backends
 
@@ -34,7 +55,7 @@ The three online FP8 types can run on two independent backends:
 
 For the cache-dit FP8 backend, `fp8_gemm` uses the native CUTLASS collective by default for all three modes. `use_native=False` selects the `torch._scaled_mm` reference path for per-row and per-tensor; per-block always uses the native blockwise path. Unsupported Linear shapes are handled through automatic padding and output slicing, so users do not need to align layer dimensions manually.
 
-`QuantizeConfig(backend=...)` defaults to `AUTO`. AUTO keeps the existing routing: `svdq*` uses the cache-dit SVDQuant path and every other type uses TorchAO. Passing `backend="cache_dit"` with `float8_per_row`, `float8_per_tensor`, or `float8_per_block` selects the native FP8 path; unsupported combinations raise instead of silently falling back. The CLI equivalent is `--quantize-backend torchao|cache_dit`.
+`QuantizeConfig(backend=...)` defaults to `AUTO`. AUTO keeps the existing routing: `svdq*` uses the cache-dit SVDQuant path and every other type uses TorchAO. Passing `backend="cache_dit"` with `float8_per_row`, `float8_per_tensor`, or `float8_per_block` selects the native FP8 path; unsupported combinations raise instead of silently falling back. The CLI equivalent is `--quantize-params backend=torchao|cache_dit`.
 
 ```python
 import cache_dit
@@ -48,14 +69,14 @@ cache_dit.quantize(
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --quantize-type float8_per_row --quantize-backend cache_dit --compile
+  --quantize-params quant_type=float8_per_row,backend=cache_dit --compile
 ```
 
 The native backend keeps the exact TorchAO granularity semantics: `float8_per_row` means per-token activations and per-output-channel weights (per-col of the mathematical `B`), `float8_per_tensor` uses one scale for the whole tensor, and `float8_per_block` uses activation blocks of `(1, 128)` and weight blocks of `(128, 128)` with a rescale after every 128 K elements. The low-level `fp8_gemm` accepts `use_native`; leave it enabled for the default CUTLASS path, or disable it to compare per-row/per-tensor against `torch._scaled_mm`.
 
 ### Native FP8 Fused MLP
 
-The cache-dit FP8 backend can fuse supported FeedForward structures after online module replacement. Set `QuantizeConfig(fp8_fused_mlp=True)` or pass `--fp8-fused-mlp` together with `--quantize-backend cache_dit`. The option is disabled by default and is rejected for TorchAO, SVDQ, and native NVFP4 configurations.
+The cache-dit FP8 backend can fuse supported FeedForward structures after online module replacement. Set `QuantizeConfig(fp8_fused_mlp=True)` or pass `--quantize-params fp8_fused_mlp=true` together with `backend=cache_dit`. The option is disabled by default and is rejected for TorchAO, SVDQ, and native NVFP4 configurations.
 
 ```python
 config = QuantizeConfig(
@@ -68,7 +89,7 @@ cache_dit.quantize(pipe.transformer, config)
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --float8 --quantize-backend cache_dit --fp8-fused-mlp
+  --quantize-params backend=cache_dit,fp8_fused_mlp=true
 ```
 
 Three structural passes are supported: standard diffusers `FeedForward` blocks with exact or tanh GELU, single-stream `proj_mlp -> GELU -> concat` blocks such as FLUX, and SwiGLU blocks with either separate value/gate projections or one half-split projection. The logs report the number of targets for each pass; enabling the option on a module with no supported target raises an error.
@@ -195,7 +216,7 @@ cache_dit.quantize(
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --nvfp4 --quantize-backend cache_dit --compile
+  --quantize-params quant_type=nvfp4,backend=cache_dit --compile
 ```
 
 The cache-dit path provides online NVFP4 W4A4 inference: each weight is
@@ -222,8 +243,8 @@ Requirements and limits:
 
 ### Native NVFP4 Fused MLP
 
-Set `QuantizeConfig(fp4_fused_mlp=True)` or pass `--fp4-fused-mlp` with
-`--quantize-backend cache_dit` to enable structural GELU and SwiGLU fusion after
+Set `QuantizeConfig(fp4_fused_mlp=True)` or pass `--quantize-params fp4_fused_mlp=true` with
+`backend=cache_dit` to enable structural GELU and SwiGLU fusion after
 online NVFP4 module replacement. The option is disabled by default and is
 rejected for TorchAO, SVDQ, and native FP8 configurations.
 
@@ -238,7 +259,7 @@ cache_dit.quantize(pipe.transformer, config)
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --nvfp4 --quantize-backend cache_dit --fp4-fused-mlp --compile
+  --quantize-params quant_type=nvfp4,backend=cache_dit,fp4_fused_mlp=true --compile
 ```
 
 The supported structures match native FP8: standard diffusers FeedForward with
@@ -280,7 +301,7 @@ cache_dit.quantize(
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --mxfp4 --compile
+  --quantize-params quant_type=mxfp4_weight_only --compile
 ```
 
 Requirements and limits:
@@ -293,11 +314,11 @@ Requirements and limits:
   spec-compliant value). Layers that do not qualify are skipped; a run that packs
   no layer raises instead of returning an unquantized module.
 - Weight-only: activations are not quantized, so `mxfp4_weight_only` is the only
-  public MXFP4 type (there is no W4A4 `mxfp4` entry, unlike `nvfp4`). `--mxfp4`
-  is an alias of `--mxfp4-weight-only`.
+  public MXFP4 type (there is no W4A4 `mxfp4` entry, unlike `nvfp4`); select it with
+  `--quantize-params quant_type=mxfp4_weight_only`.
 - Online-only: `calibrate_fn`, `serialize_to`, `precision_plan`, TP/DTensor
   weights and MXFP4 checkpoint loading/serialization are not supported.
-- `mxfp4_quantize_device` (`auto`/`cpu`/`cuda`, or `--mxfp4-quantize-device`)
+- `mxfp4_quantize_device` (`auto`/`cpu`/`cuda`, or `--quantize-params mxfp4_quantize_device=...`)
   selects where the one-time packing math runs. `auto` packs on the current
   accelerator when one is available and falls back to the weight's device; the
   packed buffers always return to the weight's own device, so quantization never
@@ -387,9 +408,9 @@ For examples, without fp8 per-tensor fallback, the cache-dit will auto skip the 
 
 ```bash
 # w/o fp8 per-tensor fallback, quantize 88 layers, skip 56 layers, performance downgrade.
-torchrun --nproc_per_node=2 -m cache_dit.generate flux2_klein_9b_kv_edit \
-   --parallel tp --compile --float8-per-row --q-verbose \
-   --disable-per-tensor-fallback
+CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux2_klein_9b_kv_edit \
+ --parallel-params 'tp=2' --compile --quantize-params \
+ quant_type=float8_per_row,verbose=true,per_tensor_fallback=false
 ```
 
 ```bash
@@ -413,8 +434,8 @@ With fp8 per-tensor fallback enabled, those layers that do not support float8 pe
 
 ```bash
 # w/ fp8 per-tensor fallback enabled, quantize 144 layers, skip 0 layer, better performance.
-torchrun --nproc_per_node=2 -m cache_dit.generate flux2_klein_9b_kv_edit \
-   --parallel tp --compile --float8-per-row --q-verbose  
+CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux2_klein_9b_kv_edit \
+ --parallel-params 'tp=2' --compile --quantize-params quant_type=float8_per_row,verbose=true
 ```
 ```bash
 # Default, enabled fp8 per-tensor fallback
@@ -583,12 +604,12 @@ cache_dit.enable_cache(
 )
 ```
 
-The current implementation requires Blackwell or newer GPUs (SM100+) and skips Linear layers whose two weight dimensions are not divisible by 16 or whose output dimensions are too small for the NVFP4 kernel. The supported CLI shortcut is:
+The current implementation requires Blackwell or newer GPUs (SM100+) and skips Linear layers whose two weight dimensions are not divisible by 16 or whose output dimensions are too small for the NVFP4 kernel. The supported CLI options are:
 
 ```bash
-python3 -m cache_dit.generate flux --nvfp4
-python3 -m cache_dit.generate flux --nvfp4 --compile
-python3 -m cache_dit.generate flux --nvfp4-weight-only
+python3 -m cache_dit.generate flux --quantize-params quant_type=nvfp4
+python3 -m cache_dit.generate flux --quantize-params quant_type=nvfp4 --compile
+python3 -m cache_dit.generate flux --quantize-params quant_type=nvfp4_weight_only
 ```
 
 The model must use bfloat16 Linear weights. The Triton activation kernel can fall back internally when a runtime shape does not satisfy its kernel constraints.
@@ -795,6 +816,100 @@ cache_dit.enable_cache(pipe, cache_config=..., parallelism_config=...)
 </details>
 
 
+## SVDQuant-FP8 (W8A8)
+
+<span style="color:#c77dff;">svdq_fp8_r32_dq</span>, <span style="color:#c77dff;">svdq_fp8_r64_dq</span>, and <span style="color:#c77dff;">svdq_fp8_r128_dq</span> keep the SVDQuant low-rank correction but quantize the residual weight and activation to E4M3 instead of 4-bit formats. This provides rank-dependent accuracy choices for compute-bound, precision-sensitive layers. Larger ranks generally reduce weight error at a small additional kernel and memory cost; rank 128 is the safest default when accuracy matters more than the extra overhead.
+
+The producer fuses per-token activation quantization with the BF16 low-rank down projection. The GEMM accumulates the E4M3 residual product and BF16 low-rank up projection into the same FP32 accumulator; there is no standalone BF16 GEMM or second pass over the dense output. Only sm120 or newer is supported, and ranks 32, 64, and 128 are available.
+
+### SVDQ-FP8 DQ
+
+The default DQ smooth strategy is <span style="color:#c77dff;">identity</span>, matching SVDQ W4A4 DQ. It needs no calibration data and no extra `svdq_kwargs`:
+
+```python
+pipe.transformer = cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="svdq_fp8_r32_dq"),
+)
+```
+
+The generate CLI accepts <span style="color:#c77dff;">--quantize-params quant_type=svdq_fp8_r{32|64|128}_dq</span>.
+
+The DQ-only <span style="color:#c77dff;">weight</span> and <span style="color:#c77dff;">weight_inv</span> strategies are optional zero-calibration heuristics, not defaults. They derive a per-input-channel scale from weight spans and can change which directions the low-rank SVD retains, but they do not use real activation outliers and are not a substitute for PTQ calibration. Measure the target model before opting in; `weight` is not accepted by the PTQ workflow.
+
+### SVDQ-FP8 PTQ
+
+Use <span style="color:#c77dff;">svdq_fp8_r{32|64|128}</span> without the `_dq` suffix and provide <span style="color:#c77dff;">calibrate_fn</span>. PTQ always uses <span style="color:#c77dff;">smooth_strategy="activation"</span>: each calibration forward updates a per-input-channel activation span, and the smooth scale is computed from those spans and the weight spans. Layers not observed during calibration are skipped rather than partially quantized with an invented scale.
+
+```python
+def calibrate_fn(module):
+  for batch in calibration_batches:
+    module(batch)
+
+quant_config = QuantizeConfig(
+  quant_type="svdq_fp8_r128",
+  calibrate_fn=calibrate_fn,
+  serialize_to="./FLUX.1-dev-svdq-fp8-r128-ptq/",
+)
+pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
+```
+
+For SVDQ-FP8 PTQ, <span style="color:#c77dff;">serialize_to</span> is optional: omit it for an in-memory quantized model, or set it to produce a reusable checkpoint. Unlike SVDQ-FP8, W4A4 PTQ requires a serialization destination.
+
+### SVDQ-FP8 checkpoint save/load
+
+Both DQ and PTQ support checkpoint serialization. Cache-DiT writes <span style="color:green;">{quant_type}.safetensors</span> and a sibling <span style="color:green;">quant_config.json</span>. Load the checkpoint into a fresh float transformer with <span style="color:#c77dff;">cache_dit.load(transformer, path)</span>, where `path` can be the checkpoint file, its directory, or a matching `QuantizeConfig`. The manifest records `precision="fp8"`, so FP8 checkpoints never enter the W4A4 unpacking path.
+
+```python
+quant_config = QuantizeConfig(
+  quant_type="svdq_fp8_r128_dq",
+  serialize_to="./FLUX.1-dev-svdq-fp8-r128/",
+  svdq_kwargs={"quantize_device": "cuda"},
+)
+pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
+
+# Later, construct the same float transformer and restore the packed weights:
+pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq-fp8-r128/")
+```
+
+The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">cache-dit-convert --quant-type svdq-fp8-r128-dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; DTensor/TP and layerwise-offload checkpoint paths are rejected. The W4A4 fused-MLP epilogue is not yet implemented for SVDQ-FP8, so <span style="color:#c77dff;">fused_mlp=True</span> is explicitly rejected.
+
+## SVDQuant-W4A8
+
+<span style="color:green;">SVDQ-W4A8</span> uses the same per-token E4M3 activation and fused BF16 low-rank branch as SVDQ-FP8, but stores the residual weight as packed E2M1 codes. Its `qweight` buffer is uint8 `[N,K/2]` with even-k in the low nibble and odd-k in the high nibble, so residual-weight storage is half of W8A8. This is a memory-oriented format, not a claim of better accuracy than W8A8; measure the target model before selecting a rank.
+
+DQ uses <span style="color:#c77dff;">svdq_w4a8_r{32|64|128}_dq</span> and defaults to <span style="color:#c77dff;">identity</span> smoothing:
+
+```python
+pipe.transformer = cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="svdq_w4a8_r64_dq"),
+)
+```
+
+The generate CLI accepts the corresponding <span style="color:#c77dff;">--quantize-params quant_type=svdq_w4a8_r{32|64|128}_dq</span> types, and the converter accepts <span style="color:#c77dff;">--quant-type svdq-w4a8-r64-dq</span> with BF16 source weights.
+
+PTQ uses the type without `_dq`, for example <span style="color:#c77dff;">svdq_w4a8_r64</span>, plus the same <span style="color:#c77dff;">calibrate_fn</span> and activation-derived smoothing described in the SVDQ-FP8 PTQ section. Unobserved layers are skipped.
+
+Both DQ and PTQ support <span style="color:#c77dff;">serialize_to</span> and <span style="color:#c77dff;">cache_dit.load</span> with checkpoint files, directories, or a matching `QuantizeConfig`. The manifest precision is `w4a8`, which keeps this packed format out of both the W4A4 and W8A8 loaders. W4A8 currently requires sm120+ and BF16 source weights; fused MLP, DTensor/TP, layerwise offload, and alternate runtime selectors are explicitly rejected.
+
+## SVDQuant W6A6 (MXFP6)
+
+<span style="color:#c77dff;">svdq_fp6_r{32|64|128}_dq</span> (alias <span style="color:#c77dff;">svdq_w6a6_*</span>) quantizes both operands to packed E2M3 and lets the tensor core apply one UE8M0 micro-scale per 32 K elements. Nothing is promoted blockwise in the mainloop: the scale rows go straight into `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X`, and the fused BF16 low-rank branch still shares the FP32 accumulator.
+
+```python
+import cache_dit
+
+cache_dit.enable_cache(
+  pipe,
+  quantize_config=cache_dit.QuantizeConfig(quant_type="svdq_fp6_r32_dq"),
+)
+```
+
+The generate CLI accepts <span style="color:#c77dff;">--quantize-params quant_type=svdq_fp6_r{32|64|128}_dq</span>; the manifest precision is `fp6`, so the packed layout stays separate from the W4A4/W8A8/W4A8 loaders. Requirements and limits are the same as W4A8: sm120+, BF16 source weights, and no DTensor/TP, fused MLP, or layerwise offload.
+
+Packing is the OCP MXFP6 layout: four codes per three bytes, little-endian within each 24-bit group, so K must be a multiple of 128 (96 bytes per 128 elements). The activation producer derives each block exponent from the group amax of the smoothed activation, which means the quantized activation carries its own `[M, K/32]` scale row instead of a per-token vector.
+
 ## SVDQuant (W4A4) DQ
 
 Cache-DiT also supports <span style="color:#c77dff;">SVDQ dynamic quantization</span> through quant types ending with <span style="color:green;">_dq</span>, such as <span style="color:#c77dff;">svdq_int4_r32_dq</span>, <span style="color:#c77dff;">svdq_int4_r128_dq</span>, <span style="color:#c77dff;">svdq_nvfp4_r32_dq</span>, and <span style="color:#c77dff;">svdq_nvfp4_r128_dq</span>. By default, this workflow keeps the low-rank SVD branch and, by default, fixes the smooth factor to 1, so users do not need to provide a calibration callback or a serialization directory.
@@ -852,7 +967,7 @@ cache_dit.enable_cache(
 )
 ```
 
-These experimental modes still avoid activation calibration, but derive non-trivial per-channel smooth factors from weight statistics alone. They are currently available as opt-in Python API settings rather than dedicated CLI shortcuts. For the shared generate helpers, Cache-DiT also exposes <span style="color:#c77dff;">--svdq-{int4|nvfp4}-r{32|64|128|256}-dq</span>, as quick INT or NVFP4 DQ entry points. The mathematical difference between the DQ smooth strategies is listed below.
+These experimental modes still avoid activation calibration, but derive non-trivial per-channel smooth factors from weight statistics alone. They are currently available as opt-in Python API settings rather than dedicated CLI shortcuts. For the shared generate helpers, Cache-DiT also exposes <span style="color:#c77dff;">--svdq-{int4|nvfp4|fp8}-r{32|64|128}-dq</span> as quick DQ entry points (INT4 and NVFP4 additionally accept rank 256). The mathematical difference between the DQ smooth strategies is listed below.
 
 <span style="color:green;">identity</span>: use the unit smooth vector directly.
 
@@ -894,24 +1009,24 @@ Intuitively, <span style="color:green;">weight_inv</span> does the opposite trad
 
 ```bash
 # default: identity smooth strategy
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy identity --svdq-calibrate-precision low
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params smooth_strategy=identity,calibrate_precision=low
 
 # experimental: weight-only heuristic
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy weight --svdq-calibrate-precision low
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params smooth_strategy=weight,calibrate_precision=low
 
 # experimental: bias the trade-off toward easier activation quantization
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy weight_inv --svdq-calibrate-precision low
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params smooth_strategy=weight_inv,calibrate_precision=low
 
 # high-rank are recommended for better precision while using SVDQ DQ, e.g, 256.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r256_dq \
-  --svdq-smooth-strategy identity --svdq-calibrate-precision low
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r256_dq \
+  --svdq-params smooth_strategy=identity,calibrate_precision=low
 
 # higher SVD decomposition precision may be helpful for better DQ accuracy.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r256_dq \
-  --svdq-smooth-strategy identity --svdq-calibrate-precision medium
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r256_dq \
+  --svdq-params smooth_strategy=identity,calibrate_precision=medium
 ```
 
 Here are some preliminary results on the impact of identity, weight-only, and weight_inv heuristics DQ smooth strategies for a SVDQ DQ sweep on FLUX.2-klein-4B. 
@@ -1031,50 +1146,38 @@ When <span style="color:#c77dff;">few_shot_auto_compile</span> is enabled, helpe
 
 If no owner-level deferred compile callback is registered, Cache-DiT falls back to compiling the quantized root module in-place with <span style="color:#c77dff;">nn.Module.compile()</span>. When the root module is a diffusers transformer that exposes <span style="color:#c77dff;">compile_repeated_blocks()</span>, that regional compile path is still preferred.
 
-The same workflow is available from the generate CLI through <span style="color:#c77dff;">--quantize-type</span> or shortcut flags:
+The same workflow is available from the generate CLI through <span style="color:#c77dff;">--quantize-params quant_type=...</span> and <span style="color:#c77dff;">--svdq-params</span>:
 
 ```bash  
 # few-shot activation-derived DQ: sample one runtime forward, then quantize.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy few_shot --svdq-few-shot-steps 1 \
-  --svdq-few-shot-relax-factor 1.5 --svdq-few-shot-relax-top-ratio 0.25 \
-  --svdq-few-shot-relax-strategy auto
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params few_shot_steps=1,few_shot_relax_factor=1.5,few_shot_relax_top_ratio=0.25,smooth_strategy=few_shot
 
 # few-shot fixed: keep the observed activation span unchanged, then recompute smooth scale.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy few_shot --svdq-few-shot-steps 1 \
-  --svdq-few-shot-relax-strategy fixed
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params few_shot_steps=1,few_shot_relax_strategy=fixed,smooth_strategy=few_shot
 
 # few-shot auto relax: larger activation spans receive larger relax factors, capped at 1.5.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy few_shot --svdq-few-shot-steps 1 \
-  --svdq-few-shot-relax-factor 1.5 --svdq-few-shot-relax-top-ratio 0.25 \
-  --svdq-few-shot-relax-strategy auto
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params few_shot_steps=1,few_shot_relax_factor=1.5,few_shot_relax_top_ratio=0.25,few_shot_relax_strategy=auto,smooth_strategy=few_shot
 
 # few-shot stable_auto relax: keep the same auto trend, but bucketize it for better stability.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy few_shot --svdq-few-shot-steps 1 \
-  --svdq-few-shot-relax-factor 1.5 --svdq-few-shot-relax-top-ratio 0.25 \
-  --svdq-few-shot-relax-strategy stable_auto
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params few_shot_steps=1,few_shot_relax_factor=1.5,few_shot_relax_top_ratio=0.25,few_shot_relax_strategy=stable_auto,smooth_strategy=few_shot
 
 # few-shot power relax: focus the extra amplification on the largest channels.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy few_shot --svdq-few-shot-steps 1 \
-  --svdq-few-shot-relax-factor 1.5 --svdq-few-shot-relax-top-ratio 0.25 \
-  --svdq-few-shot-relax-strategy power
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params few_shot_steps=1,few_shot_relax_factor=1.5,few_shot_relax_top_ratio=0.25,few_shot_relax_strategy=power,smooth_strategy=few_shot
 
 # few-shot rank relax: assign relax factors from channel rank percentiles.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy few_shot --svdq-few-shot-steps 1 \
-  --svdq-few-shot-relax-factor 1.5 --svdq-few-shot-relax-top-ratio 0.25 \
-  --svdq-few-shot-relax-strategy rank
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params few_shot_steps=1,few_shot_relax_factor=1.5,few_shot_relax_top_ratio=0.25,few_shot_relax_strategy=rank,smooth_strategy=few_shot
 
 # few-shot + deferred compile after runtime quantization completes.
-python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
-  --svdq-smooth-strategy few_shot --svdq-few-shot-steps 1 \
-  --svdq-few-shot-compile
+python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_int4_r128_dq \
+  --svdq-params few_shot_steps=1,few_shot_auto_compile=true,smooth_strategy=few_shot
 
-# Tip: increase `--svdq-few-shot-steps` from 1 to a larger number if you want to collect more
+# Tip: increase `few_shot_steps` from 1 to a larger number if you want to collect more
 # transformer/module forwards before few-shot materialization. The counter is cumulative on the
 # same armed module, so two runs of the same 50-step pipeline already contribute about 100
 # forwards in total. Larger values can improve few-shot DQ accuracy, but they also increase the
@@ -1083,13 +1186,197 @@ python -m cache_dit.generate flux2_klein_4b --quantize-type svdq_int4_r128_dq \
 
 Unlike the PTQ workflow, SVDQ dynamic quantization is <span style="color:green;">in-memory only</span>. It does not require <span style="color:#c77dff;">calibrate_fn</span> or <span style="color:#c77dff;">serialize_to</span>, and it does not support <span style="color:#c77dff;">load()</span> from a serialized checkpoint. The few-shot mode also keeps this in-memory-only contract: it delays materialization to runtime, but still does not emit a serialized checkpoint.
 
-At the backend-config level, this means DQ currently supports <span style="color:#c77dff;">identity</span> by default, experimental <span style="color:#c77dff;">weight</span> / <span style="color:#c77dff;">weight_inv</span> heuristics, and the runtime-activated <span style="color:#c77dff;">few_shot</span> mode as explicit opt-ins. In the CLI, this is controlled by <span style="color:#c77dff;">--svdq-smooth-strategy</span>, whose default value is <span style="color:#c77dff;">identity</span>. PTQ keeps the activation-derived strategy and serialized checkpoint workflow. We will support more smooth strategies in the future, and this separation makes it easier to add those as opt-in extensions without redefining the meaning of existing `_dq` quant types.
+At the backend-config level, this means DQ currently supports <span style="color:#c77dff;">identity</span> by default, experimental <span style="color:#c77dff;">weight</span> / <span style="color:#c77dff;">weight_inv</span> heuristics, and the runtime-activated <span style="color:#c77dff;">few_shot</span> mode as explicit opt-ins. In the CLI, this is controlled by <span style="color:#c77dff;">--svdq-params smooth_strategy=...</span>, whose default value is <span style="color:#c77dff;">identity</span>. PTQ keeps the activation-derived strategy and serialized checkpoint workflow. We will support more smooth strategies in the future, and this separation makes it easier to add those as opt-in extensions without redefining the meaning of existing `_dq` quant types.
 
-The CLI also exposes <span style="color:#c77dff;">--svdq-calibrate-precision</span> (alias <span style="color:#c77dff;">--svdq-calib</span>) for the SVDQ decomposition math. For DQ, the default remains <span style="color:#c77dff;">low</span> to preserve the shipped fast path, but users can now explicitly select <span style="color:#c77dff;">medium</span> or <span style="color:#c77dff;">high</span> when they want a different accuracy / quantization-time trade-off. The few-shot CLI also exposes <span style="color:#c77dff;">--svdq-few-shot-steps</span>, <span style="color:#c77dff;">--svdq-few-shot-relax-factor</span>, <span style="color:#c77dff;">--svdq-few-shot-relax-top-ratio</span>, <span style="color:#c77dff;">--svdq-few-shot-relax-strategy</span>, and <span style="color:#c77dff;">--svdq-few-shot-compile</span>. In the shared helper flow, top-level <span style="color:#c77dff;">--compile</span> is treated as a compatibility alias for few-shot runs, while <span style="color:#c77dff;">--svdq-few-shot-compile</span> is the precise switch that means "compile only after runtime quantization completes". The parser also accepts <span style="color:#c77dff;">top_q4</span> as an alias of <span style="color:#c77dff;">top</span>, but <span style="color:#c77dff;">fixed</span>, <span style="color:#c77dff;">top</span>, <span style="color:#c77dff;">auto</span>, <span style="color:#c77dff;">stable_auto</span>, <span style="color:#c77dff;">power</span>, <span style="color:#c77dff;">log</span>, and <span style="color:#c77dff;">rank</span> are the canonical strategy names.
+The CLI also exposes <span style="color:#c77dff;">--svdq-params calibrate_precision=...</span> for the SVDQ decomposition math. For DQ, the default remains <span style="color:#c77dff;">low</span> to preserve the shipped fast path, but users can now explicitly select <span style="color:#c77dff;">medium</span> or <span style="color:#c77dff;">high</span> when they want a different accuracy / quantization-time trade-off. The few-shot CLI also exposes the <span style="color:#c77dff;">few_shot_steps</span>, <span style="color:#c77dff;">few_shot_relax_factor</span>, <span style="color:#c77dff;">few_shot_relax_top_ratio</span>, <span style="color:#c77dff;">few_shot_relax_strategy</span>, and <span style="color:#c77dff;">few_shot_auto_compile</span> keys of <span style="color:#c77dff;">--svdq-params</span>. In the shared helper flow, top-level <span style="color:#c77dff;">--compile</span> is treated as a compatibility alias for few-shot runs, while <span style="color:#c77dff;">few_shot_auto_compile=true</span> is the precise switch that means "compile only after runtime quantization completes". The parser also accepts <span style="color:#c77dff;">top_q4</span> as an alias of <span style="color:#c77dff;">top</span>, but <span style="color:#c77dff;">fixed</span>, <span style="color:#c77dff;">top</span>, <span style="color:#c77dff;">auto</span>, <span style="color:#c77dff;">stable_auto</span>, <span style="color:#c77dff;">power</span>, <span style="color:#c77dff;">log</span>, and <span style="color:#c77dff;">rank</span> are the canonical strategy names.
+
+## SVDQuant packed W1A4 / W2A4 / W3A4
+
+These formats keep E2M1 activations and W4A4 Tensor Core compute, but store the residual weight in a smaller codebook before expanding it for the W4A4 kernel:
+
+| Type | Ranks | Stored residual codebook | Weight payload excluding LoRA/smooth/padding |
+|---|---|---|---:|
+| `svdq_w1a4_r{rank}[_dq]` | 0, 32, 64, 128, 256, 512 | Sign-only `{-1.5,+1.5}` | 0.189 B/weight (0.252 with three stages) |
+| `svdq_w2a4_r{rank}[_dq]` | 0, 32, 64, 128, 256, 512 | `{-1.5,-0.5,+0.5,+1.5}` | 0.314 B/weight (0.377 with three stages) |
+| `svdq_w3a4_r{rank}[_dq]` | 0, 32, 64, 128 | `{-6,-3,-1.5,-0.5,+0.5,+1.5,+3,+6}` | 0.439 B/weight |
+
+### Two-stage math (standard NVFP4 compatibility)
+
+For a residual matrix `R[N,K]`, every 16 consecutive K elements form a scale group `g`. The standard NVFP4 two-stage encoder writes one coarse scale per output channel and one FP8_E4M3 micro-scale per group:
+
+$$
+\begin{aligned}
+A_{n,g} &= \max_{k \in g} \left| R_{n,k} \right|, \\
+s^{(c)}_{n} &= \operatorname{BF16}\!\left(
+  \frac{\max_{g} A_{n,g}}{448\,C_b}
+\right), \\
+s^{(g)}_{n,g} &= \operatorname{FP8}_{E4M3}\!\left(
+  \frac{A_{n,g}}{s^{(c)}_{n} C_b}
+\right), \\
+q_{n,k} &= \operatorname*{arg\,min}_{c \in Q_b}
+  \left| \frac{R_{n,k}}{s^{(c)}_{n} s^{(g)}_{n,g}} - c \right|, \\
+\hat{R}_{n,k} &= s^{(c)}_{n} s^{(g)}_{n,g} Q_b\!\left[ q_{n,k} \right].
+\end{aligned}
+$$
+
+`C_b` is the largest codebook magnitude: `6` for W3 and `1.5` for W1/W2. The factor `448` is the largest finite E4M3 value. `s_c` is rounded to BF16 before `s_g` and the codes are derived, because that is the exact factor the W4A4 epilogue applies. W3 stores a two-bit magnitude plane plus a separate sign plane; W1 stores only a sign bit; W2 stores sign plus one magnitude bit. W1 cannot represent zero inside a nonzero group and is therefore the experimental maximum-compression tier.
+
+### Three-stage math (default for W1/W2)
+
+**Default policy:** two-stage W1/W2 have too few levels inside a 16-element group to produce meaningful images. For this reason `packed_a4_stages=3` is the default for W1A4/W2A4; it is a precision requirement, not an optional tuning knob. W3 stores a 3-bit codebook with eight signed levels and is accurate enough on its own, so `packed_a4_stages=2` remains its default to save memory; W3 stage 3 is only an optional accuracy experiment.
+
+The three-stage codec keeps the two NVFP4 scales and adds 2-bit exponents, one per subgroup. The subgroup size defaults to 4 and can be set to 2 with `svdq_kwargs={"packed_a4_inner_group": 2}` for finer local refinement. A 4-element subgroup uses four exponents per 16 elements; a 2-element subgroup uses eight:
+
+$$
+\begin{aligned}
+s_b(q) &=
+  \begin{cases}
+    q, & b=1, \\
+    \left\lfloor q/2 \right\rfloor, & b=2,
+  \end{cases}
+&
+a_b(q) &=
+  \begin{cases}
+    0, & b=1, \\
+    q \bmod 2, & b=2,
+  \end{cases} \\[4pt]
+m_1(a) &= 1.5,
+&
+m_2(a) &=
+  \begin{cases}
+    0.5, & a=0, \\
+    1.5, & a=1,
+  \end{cases} \\[4pt]
+f_1(e) &=
+  \begin{cases}
+    1/3, & e=0, \\
+    1, & e=1, \\
+    2, & e=2, \\
+    4, & e=3,
+  \end{cases}
+&
+f_2(e) &=
+  \begin{cases}
+    1, & e=0, \\
+    2, & e=1, \\
+    4, & e=2,3,
+  \end{cases} \\[4pt]
+T_b(e,q) &= (-1)^{s_b(q)}\, m_b(a_b(q))\, f_b(e), \\[4pt]
+\hat{R}_{n,k} &= s^{(c)}_{n} s^{(g)}_{n,g}\,
+  T_b\!\left(e_{n,\lfloor k/G \rfloor}, q_{n,k}\right), \quad G \in \{2,4\}.
+\end{aligned}
+$$
+
+The encoder tests all exponent tables for each subgroup, picks the table and code with the smallest squared error, and packs four 2-bit exponents into one `uint8`. The default 4-element subgroup covers 16 K elements per byte (`wmicroscales`, `uint8 [N,ceil(K/16)]`) and costs 0.5 bit/weight. The optional 2-element subgroup covers 8 K elements per byte (`uint8 [N,ceil(K/8)]`) and costs 1 bit/weight; W1 then totals 2.5 bit/weight and W2 3.5 bit/weight before the coarse scale. Every table value is already a legal E2M1 magnitude, so the exponent is folded into the B nibble during expansion; the MMA still sees exactly one scale per 16 K elements and there is no fourth runtime multiply. Explicit `svdq_kwargs={"packed_a4_stages": 2}` restores the standard two-stage format for compatibility or controlled comparisons.
+
+```python
+# W1/W2 default to three stages.
+pipe.transformer = cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="svdq_w2a4_r512_dq"),
+)
+
+# Optional finer per-2 exponent grouping (W1/W2, three stages only).
+pipe.transformer = cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(
+    quant_type="svdq_w2a4_r32_dq",
+    svdq_kwargs={"packed_a4_inner_group": 2},
+  ),
+)
+
+# Explicit two-stage NVFP4-compatible storage.
+pipe.transformer = cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(
+    quant_type="svdq_w2a4_r512_dq",
+    svdq_kwargs={"packed_a4_stages": 2},
+  ),
+)
+```
+
+The generate CLI accepts `--quantize-params quant_type=svdq_w1a4_r{32|64|128|256|512}_dq`, `quant_type=svdq_w2a4_r{32|64|128|256|512}_dq`, and `quant_type=svdq_w3a4_r{32|64|128}_dq`. `--svdq-params packed_a4_stages=2` explicitly selects the legacy two-stage codec; `packed_a4_stages=3` enables W3's optional per-8 selector (W1/W2 already default to 3); `packed_a4_inner_group=2` selects the W1/W2 per-2 exponent layout while the default stays per-4. The converter accepts the same hyphenated quant types with BF16 source weights. PTQ omits `_dq` and uses the same `calibrate_fn` and activation-derived smoothing as SVDQ-FP8/W4A8. DQ and PTQ support `serialize_to` and `cache_dit.load`; the manifest precision is `w1a4`, `w2a4`, or `w3a4`.
+
+Rank 512 is a quality-rescue option for W1/W2, not a free memory win. On FLUX.1-dev, the 494 quantized block linears contain 11.83B weights; rank 512 costs 2.75B LoRA parameters (23.2% of the block weights), rank 128 costs 5.8%, rank 64 costs 2.9%, and rank 32 costs 1.45%. With three stages enabled, the tested W2 ranks 32/64 already produce complete structure and readable text while retaining only about 4.46/4.78 GiB of persistent weights; W2 r512 reaches about 9.27 GiB on the same padded geometry. Rank 512 is therefore not the first choice for W2 unless additional prompts show a specific need for it. W3A4 r32 is 5.15 GiB and W4A4 r32 is 6.53 GiB.
+
+W1A4 is currently retained only as an experimental sign-only tier: meaningful generation currently requires **rank >= 256**; lower ranks are not expected to produce a semantically useful image. Even at rank >= 256 quality is not guaranteed: in the sampled FLUX compile check, r256 with the default per-4 codec still showed severe artifacts, while r512 was the first verified meaningful result. Prefer W2A4 unless the goal is specifically to study the sign-only storage limit.
+
+A sampled few-shot check (`smooth_strategy="few_shot"`, `few_shot_steps=2`, stages 3, inner_group 2, compile) changes the boundary slightly but not the recommendation: W1 r32 still produced only color/structure noise (7.21s, 3.77 GiB), while W1 r64 produced a recognizable cat holding a sign (7.49s, 4.09 GiB) with imperfect text. Without few-shot, the same W1 r64 configuration collapsed into a blur. The few-shot path is experimental for packed A4; it defers quantization for two root forwards, resolves activation-derived smooth scales, then materializes the packed layers and compiles the quantized transformer.
+
+The per-2 option doubles the exponent bytes. W2A4 r32 per-2 uses about 5.15 GiB and produced a valid image in the same FLUX compile check; W1A4 r32/r64 per-2 still did not produce a semantically valid image, so per-2 is not a substitute for switching W1 to W2. The per-4 layout remains the default and the recommended format for W2.
+
+### Optional W3 stage 3
+
+W3A4 defaults to the two-stage 3.5-bit codec because its 3-bit codebook already has eight signed levels and is accurate enough. Passing `svdq_kwargs={"packed_a4_stages": 3}` or `--svdq-params packed_a4_stages=3` opts into a lighter selector: one bit per eight K elements selects one of two legal-E2M1 magnitude tables, while the 3-bit W3 code still carries sign plus a two-bit magnitude index. The two tables are `{0.5,2,4,6}` and `{0.5,1.5,3,6}`.
+
+- Extra storage: `+0.125 bit/weight`; FLUX W3 r32/r64 go from 5.15/5.47 GiB to about 5.32/5.64 GiB.
+- Runtime: the selector adds one byte load and one table lookup per 32 weights; the E2M1 workspace and GEMM are unchanged.
+- Measured FLUX e2e: W3 r32 stage 3 is 6.34s versus 6.36s for stage 2. PSNR/SSIM against BF16 are 17.073/0.79439 versus 17.054/0.79424, while W4A4 r32 is 19.301/0.82608. The offline residual NMSE drops by about 34%, but the end-to-end gain is small because the residual codebook is not the only error source.
+
+![W3A4 stage 2 versus stage 3](../assets/svdq_w3_stage3_compare.png)
+
+Top-left is the BF16 reference, top-right is W3 r32 stage 2, bottom-left is W3 r32 stage 3 with the per-8 table selector, and bottom-right is W4A4 r32. The stage-3 result is structurally valid but visually close to stage 2; the small metric gain does not close the gap to W4A4.
+
+W3 stage 3 is therefore an experimental accuracy option, not the default and not a replacement for W4A4.
+
+### Memory accounting: what is and is not moved to activations
+
+W1A4/W2A4 do **not** move the codebook to the activation side. Activations always use the existing A4 path: packed E2M1 values, FP8 per-16 activation scales, and the BF16 LoRA-down activation. There is no per-token codebook index, exponent plane, or lookup buffer on activations. The 8/10-entry decode tables are compile-time constants and consume no model-sized HBM.
+
+The codebook metadata is entirely weight-side: packed code, the per-16 FP8 group scale, the optional per-4 (or per-2) exponent, and the per-channel coarse scale. Relative to W4A4's 4 code bits + 0.5 scale bits, W2 three-stage uses 2 + 0.5 + 0.5 = 3 bits/weight, saving 1.5 bits per residual weight. On the 11.83B residual weights of FLUX.1-dev that is about 2.07 GiB less persistent weight than W4A4 at the same rank.
+
+The only new runtime buffer is the expansion of the **current layer's weight** into standard E2M1 bytes. For a projection `[N,K]` that workspace is `N*K/2` bytes; the largest FLUX projection is about 18 MiB. Peak memory is therefore approximately:
+
+```text
+peak = persistent_weights + runtime_activations + one_layer_expansion_workspace
+```
+
+At the same rank, `runtime_activations` is identical between W4A4 and W1/W2/W3, so it cancels in the comparison. W2A4 r32 retains about 2.07 GiB less than W4A4 r32 and adds only the ~18 MiB transient buffer. If activations dominate total memory at very large batch or resolution, the absolute weight saving is unchanged; only its percentage of the total becomes smaller. LoRA rank is a separate variable: rank 512 adds about 5.1 GiB of BF16 LoRA and can outweigh the codec saving, so memory-friendly configurations should stay at rank 32/64.
+
+### Compile performance
+
+Same-seed FLUX.1-dev, 1024², 28 steps, `--compile`; the table reports steady-state inference time (warmup excluded), speedup over BF16 compile, and persistent transformer-weight memory on one RTX PRO 5000 72GB. W2 uses three stages; W3/W4 use the standard two-stage codec. Memory covers the 494 quantized block linears: packed code, FP8/BF16 scales, three-stage exponents, BF16 LoRA and smooth factors with the runtime's padded geometry; it excludes activations, the transient expansion workspace, and biases.
+
+| Configuration | Persistent weight memory | Inference | Speedup vs BF16 compile |
+|---|---:|---:|---:|
+| BF16 | 22.04 GiB | 14.83s | 1.00x |
+| W2A4 r32, three stages | 4.46 GiB | 6.33s | 2.34x |
+| W2A4 r64, three stages | 4.78 GiB | 6.60s | 2.25x |
+| W3A4 r32 | 5.15 GiB | 6.36s | 2.33x |
+| W3A4 r64 | 5.47 GiB | 6.66s | 2.23x |
+| W4A4 (NVFP4) r32 | 6.53 GiB | 6.01s | 2.47x |
+| W4A4 (NVFP4) r64 | 6.85 GiB | 6.19s | 2.40x |
+
+The gallery below contains the six packed configurations for the same prompt and seed. The extra W4A4 r64 row is the same-rank reference for W2/W3 r64 and is not shown in the gallery. W2 uses ranks 32/64 with three stages, W3 uses ranks 32/64 with the standard two-stage codec, and W4 uses rank 32 in the image. Labels repeat the steady-state compile latency and persistent weight memory from the table. W1A4 is not included because none of the tested W1 configurations produced a semantically valid image.
+
+![Packed A4 compile comparison](../assets/svdq_packed_a4_compile_gallery.png)
+
+W2A4 with three stages removes the low-bit blur at ranks 32/64 and reaches W3A4-level perceptual quality while using less persistent weight memory. W1A4 remains an experimental tier and is not a recommended deployment option.
+
+#### Qwen-Image-2.1-Turbo at 2048²
+
+The same six configurations on Qwen-Image-2.1-Turbo, 2048², fixed 8 steps, seed 0, `--compile`, and `--vae-tiling` (required at this resolution to keep VAE decode within 72 GB):
+
+| Configuration | Persistent weight memory | Inference | Speedup vs BF16 |
+|---|---:|---:|---:|
+| BF16 | 13.00 GiB | 18.24s | 1.00x |
+| W2A4 r32, three stages | 2.60 GiB | 11.75s | 1.55x |
+| W2A4 r64, three stages | 2.75 GiB | 11.84s | 1.54x |
+| W3A4 r32 | 3.00 GiB | 11.76s | 1.55x |
+| W3A4 r64 | 3.16 GiB | 11.88s | 1.54x |
+| W4A4 (NVFP4) r32 | 3.82 GiB | **11.21s** | **1.63x** |
+
+Memory covers the 224 quantized block linears with the same padded geometry, 128x4 SF swizzle, BF16 LoRA/smooth factors and three-stage exponents as the runtime; it excludes non-quantized modules, activations, the transient expansion workspace and biases. W2/W3 remain 4.8–6.0% behind W4A4 at 2048², consistent with the 1024² FLUX result. W2/W3 are within about 1% of each other; rank 64 adds roughly 0.1s.
+
+![Qwen-Image-2.1-Turbo 2048 compile comparison](../assets/svdq_qwen21_2048_compile_gallery.png)
+
+The expand kernel is vectorized: 32 K elements per thread, 32/64-bit packed loads, one aligned `uint4` store, and a four-weight shared decode table instead of per-weight exponent branches. On the largest FLUX projection this reduced the NCU expand duration from about 73 us to 13 us and instructions from 64.3M to 6.2M. The per-call expand is still about 19 us under nsys; side-stream overlap hides part of it, but the residual e2e gap tracks the total expand work. W2/W3 remain about 5-8% behind the same-rank W4A4 compile baseline on FLUX and 4.8-6.0% behind on Qwen 2048². Closing that residual requires cross-layer prefetch, or a producer-warp TMA/cp.async packed decode inside the GEMM; consumer-side on-chip decode was measured at 4.7-4.9ms and is not viable. Both are intentionally deferred here to preserve the single-projection (~18 MiB) workspace contract.
+
+The packed persistent tensors are never replaced by a full-model W4A4 copy. Forward expands only the current projection into a transient E2M1 workspace and overlaps that expansion with activation production on a side CUDA stream. This preserves the W4A4 GEMM path and fullgraph compile, at the cost of one projection-sized workspace. Fused MLP, DTensor/TP, layerwise offload, and alternate runtime selectors are rejected.
 
 ## SVDQ Converter CLI
 
-Cache-DiT ships a standalone converter CLI that loads a pretrained diffusion pipeline and converts it to an SVDQ W4A4 quantized format in a single step. The converter currently supports <span style="color:green;">SVDQ dynamic quantization (`_dq`)</span> only — it does not require a calibration dataset or a calibration callback.
+Cache-DiT ships a standalone converter CLI that loads a pretrained diffusion pipeline and converts it to an SVDQ W4A4 or SVDQ-FP8 quantized format in a single step. The converter currently supports <span style="color:green;">SVDQ dynamic quantization (`_dq`)</span> only — it does not require a calibration dataset or a calibration callback.
 
 The converter is available via the <span style="color:#c77dff;">cache-dit-convert</span> console script or as a runnable module:
 
@@ -1112,12 +1399,10 @@ python3 -m cache_dit.quantization.converter \
 | :--- | :---: | :---: | :--- |
 | `--model-path` | yes | — | Path to the pretrained diffusion model directory (e.g. `/path/to/FLUX.1-dev`). |
 | `--save-dir` | yes | — | Directory where the quantized checkpoint (`{quant_type}.safetensors`) and `quant_config.json` are saved. |
-| `--quant-type` | yes | — | SVDQ quant type, accepting both hyphen (`svdq-int4-r128-dq`) and underscore (`svdq_int4_r128_dq`) forms. Currently only `_dq` types are supported. |
+| `--quant-type` | yes | — | SVDQ quant type, accepting both hyphen and underscore forms, including `svdq-int4-r128-dq`, `svdq-nvfp4-r128-dq`, `svdq-fp8-r128-dq`, and `svdq-w4a8-r128-dq`. Currently only `_dq` types are supported. |
 | `--torch-dtype` | no | `bfloat16` | Torch dtype used when loading the float pipeline. One of: `float16`, `bfloat16`, `float32`. |
 | `--device` | no | `cuda` | Device to run quantization on. |
-| `--svdq-smooth-strategy` | no | `identity` | SVDQ DQ smooth strategy. One of: `identity`, `weight`, `weight_inv`, `few_shot`. See the [SVDQuant DQ section](#svdquant-w4a4-dq) for details. |
-| `--svdq-calibrate-precision` | no | `low` | Precision plan for SVDQ decomposition math. One of: `low`, `medium`, `high`. |
-| `--svdq-runtime-kernel` | no | `None` | SVDQ GEMM family: `native`, `cute`, `tilelang`, `flashinfer`, `flashinfer+cute-dsl`, or `flashinfer+cutlass-sm120`. Default is automatic: `native` for both INT4 and NVFP4. The flashinfer runtimes are comparison paths (see [SVDQ Runtime Kernel](#svdq-runtime-kernel)); bare `flashinfer` maps to `flashinfer+cutlass-sm120`. |
+| `--svdq-params` | no | — | SVDQ options as `k=v,k=v`. `smooth_strategy` (default `identity`) is one of `identity`, `weight`, `weight_inv`, `few_shot` (see the [SVDQuant DQ section](#svdquant-w4a4-dq)); `calibrate_precision` (default `low`) is one of `low`, `medium`, `high`; `runtime_kernel` (default automatic: `native` for both INT4 and NVFP4) is one of `native`, `cute`, `flashinfer`, `flashinfer+cute-dsl`, or `flashinfer+cutlass-sm120`. The flashinfer runtimes are comparison paths (see [SVDQ Runtime Kernel](#svdq-runtime-kernel)); bare `flashinfer` maps to `flashinfer+cutlass-sm120`. |
 | `--verbose` | no | `false` | Print detailed quantization information including per-layer skip reasons. |
 
 ### Usage examples
@@ -1136,13 +1421,14 @@ Output:
 ```
 Loading pipeline from black-forest-labs/FLUX.2-klein-4B ...
 Pipeline loaded: Flux2KleinPipeline
-Transformer memory before quantize: 7.22 GiB
-Quantizing transformer (svdq_int4_r128_dq) and saving to ./FLUX.2-klein-4B-svdq ...
+Transformer 'transformer' memory before quantize: 7.22 GiB
+Quantizing transformer 'transformer' (svdq_int4_r128_dq) and saving to ./FLUX.2-klein-4B-svdq ...
 Transformer memory after quantize: 2.28 GiB (3.2x reduction)
 Quantized checkpoint saved to ./FLUX.2-klein-4B-svdq/svdq_int4_r128_dq.safetensors
 Quant config saved to ./FLUX.2-klein-4B-svdq/quant_config.json
 Conversion complete. Load the quantized model with:
-  cache_dit.load(transformer, './FLUX.2-klein-4B-svdq/')
+  cache_dit.load(transformer, './FLUX.2-klein-4B-svdq')
+  cache_dit.load(transformer, './FLUX.2-klein-4B-svdq/svdq_int4_r128_dq.safetensors')
 ```
 
 **Experimental weight-only smooth strategy:**
@@ -1153,16 +1439,14 @@ cache-dit-convert \
   --model-path black-forest-labs/FLUX.2-klein-4B \
   --save-dir ./FLUX.2-klein-4B-svdq \
   --quant-type svdq-int4-r256-dq \
-  --svdq-smooth-strategy weight \
-  --svdq-calibrate-precision medium
+  --svdq-params smooth_strategy=weight,calibrate_precision=medium
 
 # SVDQ NVFP4
 cache-dit-convert \
   --model-path black-forest-labs/FLUX.2-klein-4B \
   --save-dir ./FLUX.2-klein-4B-svdq-nvfp4 \
   --quant-type svdq-nvfp4-r256-dq \
-  --svdq-smooth-strategy weight \
-  --svdq-calibrate-precision medium 
+  --svdq-params smooth_strategy=weight,calibrate_precision=medium
 ```
 
 **With explicit native runtime and verbose logging:**
@@ -1173,7 +1457,7 @@ cache-dit-convert \
   --model-path /path/to/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-svdq \
   --quant-type svdq-int4-r64-dq \
-  --svdq-runtime-kernel native \
+  --svdq-params runtime_kernel=native \
   --verbose
 ```
 
@@ -1227,20 +1511,26 @@ quant_config = QuantizeConfig(
 )
 ```
 
-The generate CLI exposes both selectors: <span style="color:#c77dff;">--svdq-runtime</span> for the backend family and <span style="color:#c77dff;">--svdq-lora-layout</span> for the `D` contract (omitting `--svdq-runtime` keeps the same native default):
+The generate CLI exposes both selectors through <span style="color:#c77dff;">--svdq-params</span>: <span style="color:#c77dff;">runtime_kernel=...</span> for the backend family and <span style="color:#c77dff;">lora_layout=...</span> for the `D` contract (omitting `runtime_kernel` keeps the same native default):
 
 ```bash
-python3 -m cache_dit.generate flux --svdq-int4-r64-dq --svdq-runtime native --compile
-python3 -m cache_dit.generate flux --svdq-nvfp4-r32-dq --svdq-runtime cute \
-  --svdq-lora-layout row_major --compile
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_int4_r64_dq \
+  --svdq-params runtime_kernel=native --compile
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r32_dq \
+  --svdq-params runtime_kernel=cute,lora_layout=row_major --compile
 # FlashInfer comparison runtimes (optional dependency, never the default).
 # Bare `flashinfer` == `flashinfer+cutlass-sm120` (ranks 32/64, SM120 only).
-python3 -m cache_dit.generate flux --svdq-nvfp4-r32-dq --svdq-runtime flashinfer
-python3 -m cache_dit.generate flux --svdq-nvfp4-r32-dq --svdq-runtime flashinfer+cute-dsl
-python3 -m cache_dit.generate flux --svdq-nvfp4-r128-dq --svdq-runtime flashinfer+cute-dsl
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r32_dq \
+  --svdq-params runtime_kernel=flashinfer
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r32_dq \
+  --svdq-params runtime_kernel=flashinfer+cute-dsl
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r128_dq \
+  --svdq-params runtime_kernel=flashinfer+cute-dsl
 # Fused MLP: works on both runtimes and both D layouts.
-python3 -m cache_dit.generate flux --svdq-nvfp4-r32-dq --svdq-fused-mlp
-python3 -m cache_dit.generate flux --svdq-nvfp4-r32-dq --svdq-runtime cute --svdq-fused-mlp
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r32_dq \
+  --svdq-params fused_mlp=true
+python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r32_dq \
+  --svdq-params runtime_kernel=cute,fused_mlp=true
 ```
 
 When loading a serialized checkpoint with a `QuantizeConfig`, an explicitly requested `runtime_kernel` / `lora_layout` overrides the value recorded in the checkpoint, since both are pure runtime dispatch choices that do not change the serialized tensors.
@@ -1317,8 +1607,9 @@ The feature is controlled by ``svdq_kwargs["fused_mlp"]`` and works automaticall
 **Quick start (CLI)**
 
 ```bash
-# Add --svdq-fused-mlp to any SVDQ generate command:
-python -m cache_dit.generate longcat_image_edit --svdq-int4-r128-dq --svdq-fused-mlp
+# Add --svdq-params fused_mlp=true to any SVDQ generate command:
+python -m cache_dit.generate longcat_image_edit \
+  --quantize-params quant_type=svdq_int4_r128_dq --svdq-params fused_mlp=true
 
 [06-09 02:56:25] [Cache-DiT] No caching or parallelism is applied.
 [06-09 02:56:25] [Cache-DiT] Quantizing transformer module: LongCatImageTransformer2DModel to svdq_int4_r128_dq ...
@@ -1398,6 +1689,6 @@ The gate is fused into the activation producer of ``down`` instead of the GEMM e
 
 ```bash
 # Qwen-Image-2.1 style gated MLP on the CuTe GEMM with its default row-major D contract.
-python3 -m cache_dit.generate qwen_image_21_turbo --svdq-nvfp4-r32-dq \
-  --svdq-runtime cute --svdq-fused-mlp
+python3 -m cache_dit.generate qwen_image_21_turbo --quantize-params quant_type=svdq_nvfp4_r32_dq \
+  --svdq-params runtime_kernel=cute,fused_mlp=true
 ```

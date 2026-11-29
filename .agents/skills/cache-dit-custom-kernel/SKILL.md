@@ -65,7 +65,7 @@ C++ 入口一律 `void` + out-param；schema 默认函数式，所以 out-param 
 
 1. `csrc/kernels/<族>/<kernel>.cu`：kernel + 入口 `TORCH_CHECK`。
 2. 声明头：`void <op>(at::Tensor ...)`，`namespace cache_dit::<族>`。
-3. registrar TU `<族>/<族>.cpp`：`void cache_dit::<族>::register_<族>_ops(pybind11::module_& ops)` 里 `ops.def("<op>", ...)`，并在 `csrc/kernels/ops.cpp` 的 `PYBIND11_MODULE` 里加一行调用。**全仓只有一个 `PYBIND11_MODULE`**。
+3. registrar TU `<族>/<族>.cpp`：`void cache_dit::<族>::register_<族>_ops(pybind11::module_& ops)` 里 `ops.def("{MODULE_NAME}_{OPS_NAME}", ...)`，并在 `csrc/kernels/ops.cpp` 的 `PYBIND11_MODULE` 里加一行调用。**全仓只有一个 `PYBIND11_MODULE`**。pybind 导出名必须带模块/算子族前缀（例如 `svdq_gemm_w4a4`、`svdq_quantize_w8a8`），不要导出裸的 `gemm_*` / `quantize_*`，避免后续扩展与其他算子族冲突；公开 torch.library schema 和 Python 包装沿用同一个带前缀名字。C++ 内部 dispatcher/kernel 是否带前缀不影响这条导出约束。
 4. `setup.py`：加 `_required_<族>_sources()`、并进 `_required_cuda_sources()`、族目录加进 `_get_cuda_extension()` 的 `include_dirs`。没有 per-family extension 了；arch 谓词只有 `_is_supported_cuda_sm_target`（ref §5.1/§5.3）。
 5. `src/cache_dit/kernels/<族>.py` 五段：`from .cuda_ext import _get_required_ops_module` → `_call_<op>` → `torch.library.define` + `impl(CUDA)` + `register_fake` → 公开包装 → `__all__`。**不要再写 per-family loader / availability getter**。
 6. `src/cache_dit/kernels/__init__.py`：re-export 公开包装；可用性只有 `cuda_ext_is_available()` / `cuda_ext_get_load_error()`（定义在 `kernels/cuda_ext.py`）；`__all__` 等于全部非下划线**算子**成员（子模块 `attn` / `comm` / `cuda_ext` / `fp8` / `models` / `svdquant` 是包属性但不进 `__all__`）。
@@ -98,7 +98,7 @@ SVDQW4A4Linear.quantize / forward_quant
   - `zgemm.h`：对外只声明 `gemm_w4a4` 与 `quantize_w4a4`。
 - `csrc/kernels/svdq/cute/fp4/gemm/`：`gemm_w4a4.{cu,cuh,h}`，NVFP4 主 GEMM、BF16 LoRA-up 融合、TMA pipeline，以及**融合 epilogue**（`qout`/`oscales`/`lora_down`/`lora_act_out`/`smooth_factor`/`fuse_silu`；`kFuseOut` 是独立模板维度，非融合实例 SASS 与数值不变）。契约见 `references/svdq-nvfp4-cute.md` §32。
 - `csrc/kernels/svdq/cute/fp4/quantize/`：`quantize_uni.cu` 是通用 producer；`quantize_impl.cuh` 是 rank 特化模板实现；`quantize_r32/64/128.cu` 只实例化各自 rank，便于并行编译；`quantize_glu.cuh` 是两族 producer 共用的 `value * silu(gate)` 成对数学（含 BF16 舍入顺序），改门控语义只改这一处。公共入口声明在 `quantize.h`。
-- cute 侧文件与 C++ kernel/host/launch 名不重复携带 `_cute`。`svdq.h`/`svdq.cpp` 只保留 `gemm_w4a4`、`quantize_w4a4` 两个 dispatcher（**声明在头、定义在 `.cpp`**，头里的非 inline 定义会让 `ops.cpp` 与 `svdq.cpp` 链接期 `multiple definition`），由 `runtime.h` 的 `RuntimeParams`（runtime/fp4/alpha/act_unsigned）与 `LoraLayout` 分派到 native/cute namespace；dispatcher 命名空间是 `cache_dit::svdq`，而 kernel 命名空间仍是全局 `svdq::native_kernels` / `svdq::cute_kernels`（所以 `svdq.cpp` 里必须写 `::svdq::cute_kernels::...`，否则会解析到 `cache_dit::svdq` 自身）。namespace 叶子名也统一为 `gemm_w4a4` / `quantize_w4a4`，native 侧只有这一份 ABI（无 ext 变体）。Python 侧同样只有 `svdq_gemm_w4a4` 与 `svdq_quantize_w4a4` 两个公共入口，没有私有宽 ABI 旁路。
+- cute 侧文件与 C++ kernel/host/launch 名不重复携带 `_cute`。`svdq.h`/`svdq.cpp` 只保留 `gemm_w4a4`、`quantize_w4a4` 两个 dispatcher（**声明在头、定义在 `.cpp`**，头里的非 inline 定义会让 `ops.cpp` 与 `svdq.cpp` 链接期 `multiple definition`），由 `runtime.h` 的 `RuntimeParams`（runtime/fp4/alpha/act_unsigned）与 `LoraLayout` 分派到 native/cute namespace；dispatcher 命名空间是 `cache_dit::svdq`，而 kernel 命名空间仍是全局 `svdq::native_kernels` / `svdq::cute_kernels`（所以 `svdq.cpp` 里必须写 `::svdq::cute_kernels::...`，否则会解析到 `cache_dit::svdq` 自身）。namespace 叶子名也统一为 `gemm_w4a4` / `quantize_w4a4`，native 侧只有这一份 ABI（无 ext 变体）。Python 侧同样只有 `svdq_gemm_w4a4` / `svdq_quantize_w4a4` 与 W8A8 对应入口，没有私有宽 ABI 旁路。pybind 导出也必须使用 `svdq_gemm_*` / `svdq_quantize_*`；`gemm_w4a4` / `quantize_w4a4` 这类裸名只允许作为 C++ 内部 dispatcher/kernel 名。
 - `csrc/kernels/svdq/runtime.h`：`RuntimeKernel` / `RuntimeParams` 与 `LoraLayout` 的**唯一**定义处。原 `runtime_params.h` 已删除；`LoraLayout` 原先定义在 cute 的 `gemm_w4a4.h`，现由 `runtime.h` 提供、cute 头 include 它。只有 host 侧依赖这个头，device kernel 体不依赖。
 - 结构体名区分实现：`W4A4QuantizeUniversalKernel` 只在 `quantize_uni.cu`，`W4A4QuantizeRankKernel` 只在 `quantize_impl.cuh`。
 - `common.h`、`Tensor.h`、`torch.h` 的共享类型仍在全局命名空间；host 侧用 `::Tensor` 避免与 `cute::Tensor` 歧义。
@@ -308,6 +308,8 @@ INT4 侧的同类 A/B 是 op 级脚本另测的（同一台机器，M=4096/n=122
 
 结论：**主体 kernel 已具备，后续瓶颈在 pass 覆盖率和正确性护栏，不在继续优化 GEMM 微架构。** 完整 pattern 矩阵、目标模型、落点和验收见 `references/svdq-fused-mlp-roadmap.md`。
 
+**SVDQ-FP8 的 fused MLP 尚未支持（2026-11-23）**：`svdq_fp8_*` 在配置层明确拒绝 `fused_mlp=True`，W8A8 GEMM 当前只有 dense BF16 输出，没有 W4A4 的 `qout/oscales/lora_down/lora_act_out/write_dense` 融合 epilogue。这是后续重点之一：先定义 E4M3 qout + per-token scale 的链间 ABI，再让 FP8 GEMM 在融合 epilogue 中完成 activation、下一层量化与 LoRA-down；可以复用 W4A4 pass 的 pattern 检测，但不能复用 4-bit pack 或 scale 布局。验收必须包含同 runtime 的 unfused 对照、rank32/64/128、ragged-M、compile、save/load 和数值对拍，禁止只测 latency。
+
 按三类优先级推进：
 
 1. **P0 正确性（2026-11-20 代码与单测已落地；真实 exact-GELU 模型回归待验收）**
@@ -329,6 +331,62 @@ INT4 侧的同类 A/B 是 op 级脚本另测的（同一台机器，M=4096/n=122
    - FLUX.2/3 packed QKV+MLP、FLUX.1 concat 整链融合属于架构专项，不混进 activation enum。
 
 禁止把量化收益算成融合收益：FLUX 上融合本身约 +3.1%、Qwen21 约 +4.4%；e2e PSNR 受 SVDQ 原子顺序噪声影响，不能作为等价性判据。不要重复已证伪的 CuTe D 归约微优化、INT4 fused store 或 MoE 强行融合。
+
+### 8.6 SVDQ-FP8 per-block 预研方案（未实现，2026-11-23）
+
+**结论：中高难度，主要难点在 GEMM 主循环，不在 quantizer。** 当前 W8A8 契约是 A `[M,K]` 每 token 一个 scale、B `[N,K]` 每输出通道一个 scale，二者都不随 K 变化，所以 `gemm_fp8_main` 先对全 K 做原始 FP32 累加，再由 `apply_scales` 乘一次。目标 blockwise 契约应对齐 plain FP8：
+
+```text
+G = K / 128
+qA[M,K], ascales[M,G]          # 激活 1x128
+qB[N,K], wscales[N/128,G]      # 残差权重 128x128
+C = sum_g( (qA_g @ qB_g^T) * ascales[:,g] * wscales[nb,g] ) + D @ L1^T + bias
+```
+
+任意一侧的 scale 随 K 变化，都不能再提到归约外；必须每个 K128 block 做 FP32 promotion 并累加。不能在现有 epilogue 上改 shape 就宣称支持。LoRA-up 仍与主分支共享 FP32 accumulator，但不能被 A/B block scale 乘到。
+
+现有可复用证据：`csrc/kernels/fp8/gemm/gemm.cuh` 的 `Fp8BlockScaleConfig = Sm120BlockwiseScaleConfig<1,128,128,K,K>`、`Fp8BlockMainloop` 和 `tile_atom_to_shape_SFA/SFB` 已实现相同 scale 布局；`csrc/kernels/fp8/quantize.cu` 已有 1x128 activation 和 128x128 weight 量化。不能直接复用整个 `GemmUniversal` 后补 LoRA：CUTLASS block scale 在 mainloop 内，LoRA-up 是另一段 MMA，普通 EVT 做不了；只允许复用 collective/layout，不允许退回独立 BF16 GEMM。
+
+**推荐先做自有 CuTe kernel 的 BN64 原型**：保留当前 TMA/LDSM、LoRA ring 和输出路径，把 K128 tile 的原始 partial 放到 `tCrP`，tile 末执行 `tCrC += tCrP * sa[m,g] * sb[nb,g]`，最后再做 LoRA-up 和 bias。BN128 下两份 C accumulator 预计会把当前约 168 REG 推到 spill 区；BN64 将 C 从 64 减到 32 REG，再加 32 REG partial，理论上接近原预算。`BM128/BN64/BK128/S3` 主流水 72KiB，加 LoRA 两档 24KiB，总计 96KiB，仍低于 sm120 的 99KiB 上限。该数字是设计估算，必须编译后查 ptxas 并实测，不能当作已验证结果。代价是 N/64 CTA 数翻倍、A 的 L2/TMA 流量增加；若原型性能不达标，再评估把 `Fp8BlockMainloop` 接入自定义 kernel，在 collective 归约后运行现有 LoRA MMA。后者可保留 BN128，但 pipeline、SharedStorage、register reconfig 的集成复杂度更高，且不修改 vendored CUTLASS。
+
+实施拆分：
+
+1. **配置与格式（低）**：默认 `per_row` 不变；增加仅 FP8 可用的 `scale_granularity="per_block"`（或等价显式字段），不能靠 scale ndim 静默猜测。`SVDQW8A8Linear`、fake schema、state-dict 与 manifest 都记录该粒度；旧 per-row checkpoint 必须原样可加载，粒度不匹配先报错。
+2. **量化器与 producer（中）**：离线 residual 按 `[N/128,128,G,128]` 求 amax；producer 输出 `ascales[M,G]`，在现有 split-K 量化+D kernel 内按全局 `k/128` 取 scale。D 的全 K BF16 归约和 finalize 不变，不能调用 plain FP8 producer 后再单独补 D。
+3. **GEMM（高）**：先完成 BN64 双 accumulator 原型，再做 rank32/64/128 和 ragged-M 包装；优化时优先查 register/spill、scale 读放大的指令数和 A 流量，不先动 LoRA 微优化。
+4. **精度预期**：收益预计主要来自 A 的 1x128 量化。既有 FLUX 探针显示 FP8 权重的相对重构误差不随 scale 粒度显著变化，因此不能承诺 128x128 B scale 本身带来明显收益；用同一份量化 checkpoint 比较 per-row/per-block，避免随机 SVD 和 split-K 原子噪声污染排序。
+
+验收矩阵：量化/反量化对拍（含零 block 和 padding）、rank 0/32/64/128、LoRA 不被 scale 污染、fake + fullgraph compile、两种粒度 save/load 及旧 checkpoint 兼容、同 runtime unfused 对照、FLUX 精度。性能基线（RTX PRO 5000，M4096/N12288/K3072，2026-11-23）：plain FP8 GEMM per-row 0.698ms、per-block 0.714ms；producer 0.010ms/0.016ms。目标是保留现有 LoRA 融合开销模型，不出现第二遍 dense 输出或独立 BF16 GEMM；若 BN64 明显慢于 CUTLASS per-block，再转向 collective 集成，不接受仅功能正确的慢路径直接落地。
+
+### 8.7 SVDQ-FP6 / W4A8 实现记录与 W6A6 预研（2026-11-23）
+
+**硬件结论已经本地执行验证，不要照抄网络截图。** SM120 没有 tcgen05 这一点正确，但“只能 MX block-scale、只支持 scale_vec::1X/UE8M0”错误：`cute/arch/mma_sm120.hpp` 提供非 block-scaled `SM120_16x8x32_TN` 的 `kind::f8f6f4`，现有 NVFP4 还使用 `SM120_16x8x64_TN_VS<E2M1,E2M1,F32,UE4M3,16>`（scale_vec::4X、block16）。最小 all-ones 探针在 RTX PRO 5000 上实际执行通过：E2M3×E2M3、E3M2×E3M2、E4M3×E2M1 的每个输出均为 K=32。编译探针使用显式 `-gencode arch=compute_120a,code=sm_120a`；简写 `-arch=sm_120a` 曾在本机生成 sm_120 PTX 并被 ptxas 拒绝，不能把该工具链现象误判成硬件不支持。
+
+**首选非 block-scaled atom + FP32 per-row scale，而不是 MX/UE8M0。** 这样可沿用 W8A8 的 `ascales[M]`、`wscales[N]` 和“全 K 归约后只乘一次”的结构，也不需要 blockwise promotion。MX-FP6（E2M3/E3M2、UE8M0/32 元素）可作为后续对照，但不是硬件强制路径。W4A8 更不能复用 NVFP4 的 K64/UE4M3/block16 契约；混合 E4M3×E2M1 使用 K32 atom。
+
+关键数据路径约束：非 block-scaled F8F6F4 的 A fragment 固定 4 个 b32、B fragment 固定 2 个 b32，FP6/FP4 以 **8-bit container** 进入 MMA，并非直接消费紧密打包位流。FP4 还需按 `fp4_shift_A/B` 将低 4-bit code 左移 2 位；FP6 不做该 shift。若 qweight/qact 直接以每码一字节存储，W6A6/W4A8 相对 FP8 没有运行时容量或带宽收益，只有精度损失——这种实现只能做正确性原型，禁止作为交付路径。生产路径必须保留 packed gmem；16U4 TMA 会把 FP4 展开到 2B/code 的 smem container，不要求 packed smem。`fp4_shift_B` 必须以 `typename TiledMma::MMA_Op{}` 调用；误传 `TiledMma` 会命中通用空重载，数值静默错误。
+
+**优先级 1：W4A8，可行且改造面最小。**
+
+- A 仍是 E4M3 `[M,K]` + FP32 `ascales[M]`，完整复用 `svdq_quantize_w8a8` 的激活量化 + LoRA-down producer；不要另起 BF16 down GEMM。
+- residual B 使用 E2M1 packed `[N,K/2]` + FP32 `wscales[N]`，scale 为 per-output-channel amax/6；离线量化复用 `packing.fp_quantize` 的 LUT-argmin 语义，nibble 序固定为 even-k 低、odd-k 高；不要把 Python LUT 的 tie 行为误写成设备 `cvt` 契约。
+- GEMM 使用 `SM120_16x8x32_TN<E4M3,E2M1,float>`，A 维持 W8A8 的 TMA/LDSM；B 采用 `16U4_ALIGN16B` TMA + `SM100_SU4_DU8x16_x4_LDSM_N`，再对每个 K32 block 调一次 `fp4_shift_B(MMA_Op{})`。`expect_tx` 按 packed gmem 字节计 `A+B/2`，smem 仍按展开 container 计 `A+B`。LoRA-up 仍是 BF16 并共享 FP32 accumulator，A/B scale 不得乘到 LoRA 项。
+- 建议新 quant type `svdq_w4a8_r{32,64,128}[_dq]`、新模块 `SVDQW4A8Linear` 和新 pybind 名 `svdq_gemm_w4a8`；checkpoint 用独立 precision 标记 packed 布局，不走 W4A4/W8A8 loader。W4A8 不需要新的 activation producer 符号，如为 API 对称增加 `svdq_quantize_w4a8`，也只能是现有 W8A8 producer 的薄包装。
+- 不含 LoRA/scale 时权重存储相对 FP8 减半；MMA 仍是 m16n8k32，不能宣称有 FP8→FP4 的算力倍率。实测 M4096/N12288/K3072/r32：W4A8 TMA GEMM 0.662ms，W8A8 0.767ms；packed-B 直接 G2R 为 4.62ms，已拒绝该慢路径。离线 FLUX 层 W4A8 误差仍显著高于 W8A8，定位是权重容量/带宽而非精度升级。
+
+W4A8 最终实现落在 `cute/fp8/gemm/gemm_w4a8.cu`（单 TU，无 `_sm120` 后缀）与 `quantize/quantize_w4a8.cu` 薄别名。FLUX r32/r64/r128 eager 为 9.47/9.56/10.13s，compile 为 7.60/7.75/8.36s；相对 BF16 的 eager PSNR/SSIM 为 17.60/0.808、18.38/0.842、19.79/0.878，视觉结构正常但不达到 W8A8 精度。真实 FLUX r32 checkpoint 5.852GiB、494 层，加载 2.33s，加载/内存推理 9.73/9.68s，往返图 PSNR/SSIM 39.40/0.9909。NCU：Tensor 85.7%、168 REG、0 spill、DRAM 10.76%，因此停止继续调主循环。
+
+**优先级 2：W6A6，硬件可行但后置。** 建议 quant type `svdq_fp6_r{32,64,128}[_dq]`，先用 E2M3，E3M2 作为动态范围对照。A/B 都是 FP6 packed 6-bit（4 码 3 字节）+ FP32 per-row scales，主 MMA 分别使用 E2M3×E2M3 或 E3M2×E3M2。CUTLASS 已有 `cvt.rn.satfinite.e2m3x2/e3m2x2.f32`，producer 可沿用 split-K + LoRA-down 结构，但必须新增 FP6 量化、packed activation ABI 和 A/B 两侧的 6→8 fragment 解包。权重/激活理论存储流量相对 FP8 各减 25%（不含 scale/LoRA），没有自动的 1.5× tensor-core 算力提升。只有真实 FLUX 离线误差和原型性能证明其相对 W4A8/FP8 有优势时才继续。
+
+共同验收：packed 随机位型与饱和/零值对拍、PyTorch 解包参考 GEMM、rank 0/32/64/128、LoRA scale 隔离、ragged-M/N/K、fake + fullgraph compile、PTQ/DQ 与 checkpoint 往返、旧格式不回归、无独立 BF16 分支；最后用同一份量化因子比较 FLUX 精度和性能。先用离线 codebook/真实激活探针筛选 W6A6 与 W4A8，避免在收益不成立时投入完整 kernel。
+
+**W1A4/W2A4/W3A4 首版（2026-11-23，本地实现）**：代码在 `cute/fp4/gemm/gemm_wNa4.{h,cu}` 与 `src/cache_dit/quantization/svdquant/wNa4.py`，共享 `gemm_w4a4.cuh` 的 `W4A4CuteTraits`（新增 `kWeightBits=1/2/3`）。W1 为 sign-only `{±1.5}`，W2 为 `{±0.5,±1.5}`，W3 为 low2 magnitude `{0.5,1.5,3,6}` + 独立 sign plane；三者都沿用 per-16 UE4M3 + per-channel coarse scale。B 不再做 1/2/3-bit SW32 atom：消费者线程把 packed B 直接解码进既有 E2M1 B smem 布局，再用原 LDSM；`kTxBytesMain` 在 packed 模式只计 SFB，否则 `full` barrier 会死锁。W1/W2/W3 的 E2M1 展开与“load-time 展开后走未改 W4A4”的 oracle 已做到逐位相等；W3 low plane 是 2-bit，提取步长必须用 `kLoBits`，不能误用总位宽 3。**实测 on-chip 解码路径（消费者每 K tile 从 gmem 解码到 sB）在 M4096/N12288/K3072 约 2.52ms，而 W4A4 0.46ms，已证明不可交付**；生产 forward 改为 `expand_wna4` 轻量 CUDA kernel 生成**单层瞬时 E2M1 workspace**，再调用未改 W4A4，实测约 0.49ms（≈1.06×），持久权重仍是 1/2/3-bit，峰值只多一个投影。后续若要把 workspace 也消掉，需要 TMA staging + 向量化 S2R，当前未完成。后续已补 DQ/PTQ/checkpoint/CLI；fused MLP 仍拒绝。W1/W2 扩展 rank512/256，并新增可选三阶段 `wmicroscales`（每 byte 4 个 2-bit exponent）。`packed_a4_inner_group` 默认 4（`[N,K/16]`），可设 2（`[N,K/8]`，每 2 个 K 元素共享 exponent，仅 W1/W2 三阶段）；expand 与 on-chip 解码都用 `micro_index=(k)/(4*inner_group)` 与 `shift=(((k%(4*inner_group))/inner_group)+i/inner_group)*2`，由共享 `packed_a4_nibble(bits, code, inner)` 折叠成 E2M1。`inner=-1` 的两级数值逐位不变，但内核形参、常量块和 packed 解码分支均有变化，未做 SASS diff。FLUX 实测 W2r512s3 从 r32 两级的 PSNR 11.49/SSIM 0.536 提升到 17.39/0.780，接近 W3r32 的 17.20/0.794；但 rank512 的 LoRA 占 23.2%，三阶段总权重约 9.27GiB 高于 W4A4r32 的 6.53GiB，因此定位为质量救援而非省显存。
+
+**WNa4 e2e 性能状态（2026-11-24，未追平 W4A4）**：`expand_wna4` 已改为 G=4 快路径：每线程 32 个 K 元素、W1 4B/W2 8B/W3 8B low+4B sign 向量 load、16B `uint4` store、4 权重 shared LUT；G=2 与非 32 对齐仍走 reference。NCU 最大层 expand 从 73.1us 降到 12.9us，指令 64.3M→6.2M，branch divergence 703,833→4,608；nsys 稳态仍约 19us/call，e2e 仍与 expand 总时间同量级。FLUX 同 rank：W2 r32 6.33、r64 6.60；W3 r32 6.36、r64 6.66；W4 r32 6.01、r64 6.19，即 packed 仍慢 5–8%。Qwen-Image-2.1-Turbo 2048²、8 steps、compile + VAE tiling：BF16 18.24s/13.00GiB；W2 r32 11.75s/2.60GiB、r64 11.84s/2.75GiB；W3 r32 11.76s/3.00GiB、r64 11.88s/3.16GiB；W4 r32 11.21s/3.82GiB，packed 慢 4.8–6.0%。**保留单层约 18MiB workspace，未启用跨层缓存/CUDA Graph；用户明确接受当前差距。** on-chip 负结果：consumer 直接 decode 4.9ms，32-bit smem store 只从 5.385ms 降到 4.703ms；NCU 1.8B instructions、18.4% occupancy、4.7M shared bank conflicts，不能替代 expand。后续三条路线：① 两个 18MiB workspace 的跨层预取（上一层 GEMM 期间 expand 下一层；需 block 级/顺序 trace 与 fallback，compiled repeated block 内不能捕获 next 指针）；② TMA/cp.async packed 权重进 SMEM + producer warp 向量解码，省 workspace 往返，但需额外 SMEM 与流水改造；③ `expand_wna4_into` + 固定 out buffer 的 workspace 复用/CUDA Graph（当前 side-stream+动态分配会挂起，单独预计只省 0.05–0.12s）。所有方案必须先跑 `test_svdquant_wNa4.py` 位对拍，再以同 rank FLUX compile e2e 验收。
+
+**W3 可选 stage3（2026-11-24，默认仍 stage2）**：W3 保持 3-bit code（sign+2-bit magnitude），可选 per-8 1-bit selector 在两张某 E2M1 magnitude 表 `{0.5,2,4,6}`、`{0.5,1.5,3,6}` 间选择；`wmicroscales` 为 `[N,K/64]`，`+0.125 bit/weight`。FLUX r32/r64 显存 5.15/5.47→5.32/5.64GiB。离线真实 residual NMSE：baseline 0.0316、per-8 1-bit 0.0208、per-16 2-bit 0.0214、per-8 2-bit 0.0177；同码率下 per-8 1-bit 最优，per-8 2-bit 再降约15%但 selector 码率翻倍。FLUX W3r32 stage3 e2e 6.34s，PSNR/SSIM 17.073/0.79439，对比 stage2 17.054/0.79424；W4r32 19.301/0.82608，说明 residual codebook 不是主要误差源。结论：W3 stage3 只作 opt-in 精度实验，默认 stage2；不优先实现 per-8 2-bit。开关 `packed_a4_stages=3` / `--svdq-params packed_a4_stages=3`；编码器 `quantize_residual_w3_stage3`，expand `expand_wna4_w3_stage3_kernel`，on-chip `packed_a4_w3_table_nibble`。
+
+**W1 packed few-shot（2026-11-24，实验性）**：原 `wNaN` 对 packed A4 硬拒绝 few-shot；现改为 packed 也 arm `SVDQFewShotRuntimeController`，finalize 时用 resolved smooth 直接走 `_quantize_linear`；W1 允许 `few_shot_auto_compile=True`，默认路径不变。FLUX 1024²、28 steps、compile、`few_shot_steps=2`、stage3+G2：W1 r32 7.21s/3.77GiB 仍是色块/结构噪声（PSNR 8.15/SSIM 0.310），W1 r64 7.49s/4.09GiB 生成可辨识的猫+牌子（文字不完美，PSNR 9.60/SSIM 0.434 主要受构图差异影响）；同 r64 无 few-shot 是模糊色块。结论：few-shot 把 W1 的有效门槛从 r256 降到 r64 左右，但 r32 仍不可用，W1 仍只作实验档。
 
 ## 9. 模型专属算子族（`csrc/kernels/models` + `src/cache_dit/kernels/models`）
 

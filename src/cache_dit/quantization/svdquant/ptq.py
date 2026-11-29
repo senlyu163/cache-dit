@@ -16,12 +16,11 @@ from ...offload import _apply_layerwise_offload
 from ...offload import _find_offload_related_hf_hook
 from ...offload import get_layerwise_offload_handles
 from ...logger import init_logger
-from ...utils import check_quantized
 from ..config import QuantizeConfig
 from ..config import _get_svdq_precision
 from ..config import _parse_svdq_quant_type
 from ..config import _resolve_svdq_kwargs
-from ..observers import QuantizeObserver
+from ..config import _SVDQ_PACKED_A4_RANKS
 from .dtensor import SVDQW4A4ShardLinear
 from .linear import SVDQW4A4Linear
 from .quantizer import _ActivationSpanAccumulator
@@ -41,6 +40,15 @@ _SVDQ_QUANT_CONFIG_VERSION = 2
 _SVDQ_QUANT_CONFIG_FILENAME = "quant_config.json"
 _ROOT_LAYER_NAME = "__root__"
 _RUNTIME_LAYERWISE_OFFLOAD_HANDLE_ATTR = "_svdq_runtime_layerwise_offload_handle"
+
+
+def _validate_svdq_manifest_rank(precision: str, rank: Any, path: str) -> None:
+  allowed_ranks = _SVDQ_PACKED_A4_RANKS.get(precision)
+  if allowed_ranks is None:
+    return
+  if rank not in allowed_ranks:
+    raise ValueError(f"SVDQ-{precision.upper()} checkpoint at {path} has invalid rank {rank}; "
+                     f"expected {allowed_ranks}.")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -675,7 +683,7 @@ class SVDQPTQCalibrator:
 
   The calibrator registers forward-pre-hooks on candidate float `nn.Linear`
   layers, reduces each observed activation batch to a per-channel span vector,
-  and exposes the finalized spans to `quantize_svdq_ptq`.
+  and exposes the finalized spans to `wNa4._quantize_svdq_w4a4`.
   """
 
   def __init__(self, context: SVDQPTQContext) -> None:
@@ -995,6 +1003,20 @@ class SVDQFewShotRuntimeController:
     )
 
 
+def _filter_serialized_svdq_kwargs(precision: str, svdq_kwargs: dict[str, Any]) -> dict[str, Any]:
+  """Drop the packed-stage field where it is not part of the on-disk format.
+
+  Older cache-dit releases reject unknown svdq_kwargs keys. Two-stage checkpoints should therefore
+  look exactly like their legacy manifests; only the three-stage W1/W2/W3 formats need the key.
+  """
+  filtered = dict(svdq_kwargs)
+  if precision not in ("w1a4", "w2a4", "w3a4") or int(filtered.get("packed_a4_stages", 2)) == 2:
+    filtered.pop("packed_a4_stages", None)
+  if (precision not in ("w1a4", "w2a4") or int(filtered.get("packed_a4_inner_group", 4)) == 4):
+    filtered.pop("packed_a4_inner_group", None)
+  return filtered
+
+
 def _build_serialized_metadata(
   *,
   quant_type: str,
@@ -1010,7 +1032,7 @@ def _build_serialized_metadata(
     "rank": rank,
     "precision": precision,
     "quantized_layer_names": [_serialize_layer_name(name) for name in quantized_layer_names],
-    "svdq_kwargs": svdq_kwargs,
+    "svdq_kwargs": _filter_serialized_svdq_kwargs(precision, svdq_kwargs),
   }
   return {_SVDQ_METADATA_KEY: json.dumps(payload, sort_keys=True)}
 
@@ -1064,11 +1086,28 @@ def _save_quantized_module(
   _, save_file = _import_safetensors()
   tensors: dict[str, torch.Tensor] = {}
   should_write = True
+  expected_linear_type = SVDQW4A4Linear
+  if precision == "fp8":
+    from .linear import SVDQW8A8Linear
+
+    expected_linear_type = SVDQW8A8Linear
+  elif precision == "w4a8":
+    from .linear import SVDQW4A8Linear
+
+    expected_linear_type = SVDQW4A8Linear
+  elif precision in ("w6a6", "fp6"):
+    from .linear import SVDQW6A6Linear
+
+    expected_linear_type = SVDQW6A6Linear
+  elif precision in ("w1a4", "w2a4", "w3a4"):
+    from .linear import SVDQWNA4Linear
+
+    expected_linear_type = SVDQWNA4Linear
   for layer_name in quantized_layer_names:
     submodule = _get_named_submodule(module, layer_name)
-    if not isinstance(submodule, SVDQW4A4Linear):
-      raise TypeError(
-        f"Expected SVDQW4A4Linear at {layer_name or _ROOT_LAYER_NAME}, got {type(submodule)}.")
+    if not isinstance(submodule, expected_linear_type):
+      raise TypeError(f"Expected {expected_linear_type.__name__} at "
+                      f"{layer_name or _ROOT_LAYER_NAME}, got {type(submodule)}.")
     serialized_name = _serialize_layer_name(layer_name)
     if isinstance(submodule, SVDQW4A4ShardLinear):
       layer_state_dict, layer_should_write = submodule.gather_for_save()
@@ -1114,6 +1153,7 @@ def _validate_quant_config_snapshot(path: str, payload: dict[str, Any]) -> dict[
   rank = payload.get("rank")
   if not isinstance(rank, int):
     raise ValueError(f"SVDQ quant_config at {path} is missing a valid integer rank.")
+  _validate_svdq_manifest_rank(payload["precision"], rank, path)
 
   checkpoint_path = payload.get("checkpoint_path")
   if not isinstance(checkpoint_path, str) or not checkpoint_path:
@@ -1140,6 +1180,10 @@ def _validate_quant_config_snapshot(path: str, payload: dict[str, Any]) -> dict[
 
   svdq_kwargs = payload.get("svdq_kwargs", {})
   payload["svdq_kwargs"] = _resolve_svdq_kwargs(svdq_kwargs)
+  if (payload["svdq_kwargs"]["packed_a4_stages"] == 3
+      and payload["precision"] not in ("w1a4", "w2a4", "w3a4")):
+    raise ValueError(f"SVDQ quant_config at {path} enables three-stage scales for "
+                     f"{payload['precision']!r}; only W1A4/W2A4/W3A4 support it.")
   payload["exclude_layers"] = exclude_layers
   payload["regional_quantize"] = regional_quantize
   payload["repeated_blocks"] = repeated_blocks
@@ -1231,6 +1275,10 @@ def _validate_serialized_payload(path: str, payload: dict[str, Any]) -> dict[str
   rank = payload.get("rank")
   if not isinstance(rank, int):
     raise ValueError(f"SVDQ PTQ checkpoint at {path} is missing a valid integer rank.")
+  _validate_svdq_manifest_rank(precision, rank, path)
+  if precision in ("fp8", "w4a8", "w6a6", "fp6") and rank not in (0, 32, 64, 128):
+    raise ValueError(f"SVDQ-{precision.upper()} checkpoint at {path} has invalid rank {rank}; "
+                     "expected 0, 32, 64 or 128.")
 
   quantized_layer_names = payload.get("quantized_layer_names")
   if not isinstance(quantized_layer_names, list) or not quantized_layer_names:
@@ -1239,6 +1287,10 @@ def _validate_serialized_payload(path: str, payload: dict[str, Any]) -> dict[str
 
   svdq_kwargs = payload.get("svdq_kwargs", {})
   payload["svdq_kwargs"] = _resolve_svdq_kwargs(svdq_kwargs)
+  if (payload["svdq_kwargs"]["packed_a4_stages"] == 3
+      and precision not in ("w1a4", "w2a4", "w3a4")):
+    raise ValueError(f"SVDQ PTQ checkpoint at {path} enables three-stage scales for "
+                     f"{precision!r}; only W1A4/W2A4/W3A4 support it.")
   return payload
 
 
@@ -1372,20 +1424,37 @@ def _quantize_context_layers(
 
     if smooth_scales is not None:
       smooth_scale, smooth_scale_orig = smooth_scales
-      quantized_module = _quantize_from_smooth_scale(
-        float_module,
-        smooth_scale,
-        smooth_scale_orig=smooth_scale_orig,
-        quant_type=context.quantize_config.quant_type,
-        rank=context.rank,
-        precision=context.precision,
-        torch_dtype=quantized_torch_dtype,
-        device=quantize_device,
-        calibrate_precision=context.svdq_kwargs["calibrate_precision"],
-        runtime_kernel=context.svdq_kwargs["runtime_kernel"],
-        lora_layout=context.svdq_kwargs["lora_layout"],
-        svd_refine_iters=context.svdq_kwargs["svd_refine_iters"],
-      )
+      if context.precision in ("w1a4", "w2a4", "w3a4"):
+        # Packed A4 uses _quantize_linear instead of the W4A4 quantizer. Few-shot has already
+        # resolved the activation-derived smooth vector, so pass it through directly.
+        from .wNa4 import _quantize_linear
+        bits = {"w1a4": 1, "w2a4": 2, "w3a4": 3}[context.precision]
+        quantized_module = _quantize_linear(
+          float_module,
+          bits,
+          rank=context.rank,
+          smooth_factor=smooth_scale,
+          torch_dtype=quantized_torch_dtype,
+          device=quantize_device,
+          calibrate_precision=context.svdq_kwargs["calibrate_precision"],
+          stages=int(context.svdq_kwargs["packed_a4_stages"]),
+          inner_group=int(context.svdq_kwargs["packed_a4_inner_group"]),
+        )
+      else:
+        quantized_module = _quantize_from_smooth_scale(
+          float_module,
+          smooth_scale,
+          smooth_scale_orig=smooth_scale_orig,
+          quant_type=context.quantize_config.quant_type,
+          rank=context.rank,
+          precision=context.precision,
+          torch_dtype=quantized_torch_dtype,
+          device=quantize_device,
+          calibrate_precision=context.svdq_kwargs["calibrate_precision"],
+          runtime_kernel=context.svdq_kwargs["runtime_kernel"],
+          lora_layout=context.svdq_kwargs["lora_layout"],
+          svd_refine_iters=context.svdq_kwargs["svd_refine_iters"],
+        )
     else:
       quantized_module = _quantize_from_activation_span(
         float_module,
@@ -1423,229 +1492,6 @@ def _quantize_context_layers(
   return module, quantized_layer_names
 
 
-def quantize_svdq_ptq(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Module:
-  """Run post-training SVDQ quantization over a module in place.
-
-  :param module: Root module containing the float `nn.Linear` layers to quantize.
-  :param quantize_config: SVDQ `QuantizeConfig` describing calibration, scope
-  filters, serialization target, and SVDQ-specific kwargs.
-
-  :returns: The input module with eligible `nn.Linear` submodules replaced by
-  `SVDQW4A4Linear` instances. The return value may be a new module only when
-  the root module itself is quantized.
-  """
-
-  if not isinstance(module, nn.Module):
-    raise TypeError(f"Expected nn.Module, got {type(module)}.")
-  if not quantize_config.is_svdq():
-    raise ValueError(
-      f"quantize_svdq_ptq only supports SVDQ quant types, got {quantize_config.quant_type}.")
-  if check_quantized(module):
-    logger.warning("Module %s is already quantized, skipping SVDQ PTQ.", module.__class__.__name__)
-    return module
-
-  context = SVDQPTQContext.from_config(module, quantize_config)
-  calibrator = SVDQPTQCalibrator(context)
-  quantize_device = _resolve_svdq_quantize_device(module, context.svdq_kwargs)
-  # Per-layer accuracy observers (diagnostics). Completely skipped unless the
-  # caller opted in via QuantizeConfig(observer=QuantizationObserverConfig(
-  # enabled=True)): no module walk, no bf16 snapshot, no hooks.
-  observer = QuantizeObserver(getattr(quantize_config, "observer", None))
-  observer_refs = observer.capture_references(module)
-  calibrator.register(observation_device=quantize_device)
-
-  was_training = module.training
-  module.eval()
-  try:
-    with torch.inference_mode():
-      _call_with_supported_kwargs(
-        quantize_config.calibrate_fn,
-        model=module,
-        quantize_config=quantize_config,
-        calibrator=calibrator,
-        component_name=getattr(module, "_actual_module_name", module.__class__.__name__),
-        svdq_kwargs=context.svdq_kwargs,
-      )
-  finally:
-    calibrator.remove()
-    module.train(was_training)
-
-  module, quantized_layer_names = _quantize_context_layers(
-    module,
-    context,
-    quantize_device=quantize_device,
-    activation_spans=calibrator.activation_spans,
-  )
-  if observer_refs:
-    observer.attach(module, observer_refs)
-  observed_layer_names = sorted(calibrator.activation_spans)
-
-  if not quantized_layer_names:
-    raise RuntimeError("SVDQ PTQ completed calibration but no layers were quantized. "
-                       f"Skipped layers: {context.skipped_reasons}.")
-
-  if context.svdq_kwargs.get("fused_mlp", False):
-    from .passes import apply_passes
-    apply_passes(module)
-
-  _attach_quantization_metadata(
-    module,
-    quant_type=quantize_config.quant_type,
-    quantized_layer_names=quantized_layer_names,
-    exclude_layers=context.exclude_layers,
-    svdq_kwargs=context.svdq_kwargs,
-    checkpoint_path=quantize_config.serialize_to,
-    quantize_config=quantize_config,
-  )
-  writer_rank = _save_quantized_module(
-    module,
-    serialize_to=quantize_config.serialize_to,
-    quant_type=quantize_config.quant_type,
-    rank=context.rank,
-    precision=context.precision,
-    quantized_layer_names=quantized_layer_names,
-    svdq_kwargs=context.svdq_kwargs,
-  )
-  if writer_rank:
-    _save_quant_config_snapshot(
-      _build_quant_config_snapshot(
-        checkpoint_path=quantize_config.serialize_to,
-        quant_type=quantize_config.quant_type,
-        rank=context.rank,
-        exclude_layers=context.exclude_layers,
-        regional_quantize=context.regional_quantize,
-        repeated_blocks=context.repeated_blocks,
-        verbose=context.verbose,
-        svdq_kwargs=context.svdq_kwargs,
-        backend=quantize_config.backend,
-      ),
-      checkpoint_path=quantize_config.serialize_to,
-    )
-  module.train(was_training)
-  _log_quantize_summary(
-    context,
-    quantized_layer_names=quantized_layer_names,
-    serialize_to=quantize_config.serialize_to,
-    observed_layer_names=observed_layer_names,
-  )
-  calibrator.activation_spans.clear()
-  _maybe_collect_svdq_garbage(quantize_device)
-  return module
-
-
-def quantize_svdq_dq(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Module:
-  """Run in-memory SVDQ dynamic quantization over a module in place.
-
-  :param module: Root module containing the float `nn.Linear` layers to quantize.
-  :param quantize_config: SVDQ `QuantizeConfig` describing the dynamic quantization
-    scope and rank.
-
-  :returns: The input module with eligible `nn.Linear` submodules replaced by
-    `SVDQW4A4Linear` instances. The return value may be a new module only when
-    the root module itself is quantized.
-  """
-
-  if not isinstance(module, nn.Module):
-    raise TypeError(f"Expected nn.Module, got {type(module)}.")
-  if not quantize_config.is_svdq_dq():
-    raise ValueError("quantize_svdq_dq only supports SVDQ dynamic quant types ending with '_dq', "
-                     f"got {quantize_config.quant_type}.")
-  if check_quantized(module):
-    logger.warning(
-      "Module %s is already quantized, skipping SVDQ dynamic quantization.",
-      module.__class__.__name__,
-    )
-    return module
-  if getattr(module, "_svdq_pending_quantization", False):
-    logger.warning(
-      "Module %s already has pending SVDQuant few-shot quantization, skipping re-arming.",
-      module.__class__.__name__,
-    )
-    return module
-
-  context = SVDQPTQContext.from_config(module, quantize_config)
-  quantize_device = _resolve_svdq_quantize_device(module, context.svdq_kwargs)
-
-  if quantize_config.is_svdq_dq_few_shot():
-    controller = SVDQFewShotRuntimeController(
-      context=context,
-      quantize_device=quantize_device,
-      serialize_to=quantize_config.serialize_to,
-    )
-    return controller.arm()
-
-  # Per-layer accuracy observers (diagnostics). Completely skipped unless the
-  # caller opted in via QuantizeConfig(observer=QuantizationObserverConfig(
-  # enabled=True)): no module walk, no bf16 snapshot, no hooks.
-  observer = QuantizeObserver(getattr(quantize_config, "observer", None))
-  observer_refs = observer.capture_references(module)
-
-  was_training = module.training
-  module.eval()
-  try:
-    module, quantized_layer_names = _quantize_context_layers(
-      module,
-      context,
-      quantize_device=quantize_device,
-      activation_spans=None,
-    )
-  finally:
-    module.train(was_training)
-  if observer_refs:
-    observer.attach(module, observer_refs)
-
-  if not quantized_layer_names:
-    raise RuntimeError("SVDQ dynamic quantization found no layers to quantize. "
-                       f"Skipped layers: {context.skipped_reasons}.")
-
-  if context.svdq_kwargs.get("fused_mlp", False):
-    from .passes import apply_passes
-    apply_passes(module)
-
-  _attach_quantization_metadata(
-    module,
-    quant_type=quantize_config.quant_type,
-    quantized_layer_names=quantized_layer_names,
-    exclude_layers=context.exclude_layers,
-    svdq_kwargs=context.svdq_kwargs,
-    checkpoint_path=quantize_config.serialize_to,
-    quantize_config=quantize_config,
-  )
-  if quantize_config.serialize_to is not None:
-    writer_rank = _save_quantized_module(
-      module,
-      serialize_to=quantize_config.serialize_to,
-      quant_type=quantize_config.quant_type,
-      rank=context.rank,
-      precision=context.precision,
-      quantized_layer_names=quantized_layer_names,
-      svdq_kwargs=context.svdq_kwargs,
-    )
-    if writer_rank:
-      _save_quant_config_snapshot(
-        _build_quant_config_snapshot(
-          checkpoint_path=quantize_config.serialize_to,
-          quant_type=quantize_config.quant_type,
-          rank=context.rank,
-          exclude_layers=context.exclude_layers,
-          regional_quantize=context.regional_quantize,
-          repeated_blocks=context.repeated_blocks,
-          verbose=context.verbose,
-          svdq_kwargs=context.svdq_kwargs,
-          backend=quantize_config.backend,
-        ),
-        checkpoint_path=quantize_config.serialize_to,
-      )
-  _log_quantize_summary(
-    context,
-    quantized_layer_names=quantized_layer_names,
-    serialize_to=quantize_config.serialize_to,
-    observed_layer_names=None,
-  )
-  _maybe_collect_svdq_garbage(quantize_device)
-  return module
-
-
 def load_svdq(
   module: nn.Module,
   quantize_config_or_path: QuantizeConfig | str,
@@ -1657,7 +1503,7 @@ def load_svdq(
   :param quantize_config_or_path: Either a `QuantizeConfig` whose `serialize_to`
   points at an SVDQ checkpoint or a direct checkpoint path.
 
-  :returns: The module with serialized layers replaced by `SVDQW4A4Linear` instances.
+  :returns: The module with serialized layers replaced by the matching SVDQ runtime modules.
   The return value may be a new module if the root layer itself was
   serialized and loaded.
   """
@@ -1680,6 +1526,9 @@ def load_svdq(
   if quant_config_snapshot is not None and quant_config_snapshot["quant_type"] != quant_type:
     raise ValueError("The SVDQ checkpoint quant_type does not match quant_config.json: "
                      f"{quant_type} vs {quant_config_snapshot['quant_type']}.")
+  if quant_config_snapshot is not None and quant_config_snapshot["rank"] != rank:
+    raise ValueError("The SVDQ checkpoint rank does not match quant_config.json: "
+                     f"{rank} vs {quant_config_snapshot['rank']}.")
 
   if isinstance(quantize_config_or_path, QuantizeConfig):
     if not quantize_config_or_path.is_svdq():
@@ -1741,37 +1590,77 @@ def load_svdq(
 
     torch_dtype = layer_state_dict["smooth_factor"].dtype
     local_weight, tp_spec = SVDQW4A4ShardLinear.resolve_local(float_module.weight)
-    local_layer_state_dict = SVDQW4A4ShardLinear.shard_for_load(layer_state_dict, tp_spec)
-    if tp_spec is None:
-      quantized_module = SVDQW4A4Linear.from_linear(
-        float_module,
-        rank=rank,
-        precision=precision,
-        runtime_kernel=svdq_kwargs["runtime_kernel"],
-        lora_layout=svdq_kwargs.get("lora_layout"),
-        torch_dtype=torch_dtype,
-        device=load_device,
-      )
-    else:
-      quantized_module = SVDQW4A4ShardLinear(
-        in_features=int(local_weight.shape[1]),
-        out_features=int(local_weight.shape[0]),
+    if precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
+      if precision == "fp8":
+        from .linear import SVDQW8A8Linear
+
+        linear_type = SVDQW8A8Linear
+      elif precision == "w4a8":
+        from .linear import SVDQW4A8Linear
+
+        linear_type = SVDQW4A8Linear
+      elif precision in ("w6a6", "fp6"):
+        from .linear import SVDQW6A6Linear
+
+        linear_type = SVDQW6A6Linear
+      else:
+        from .linear import SVDQW1A4Linear
+        from .linear import SVDQW2A4Linear
+        from .linear import SVDQW3A4Linear
+
+        linear_type = {
+          "w1a4": SVDQW1A4Linear,
+          "w2a4": SVDQW2A4Linear,
+          "w3a4": SVDQW3A4Linear
+        }[precision]
+      if tp_spec is not None:
+        raise NotImplementedError(f"SVDQ-{precision.upper()} checkpoint loading does not support "
+                                  "DTensor/TP layers.")
+      if torch_dtype != torch.bfloat16:
+        raise ValueError(f"SVDQ-{precision.upper()} checkpoints require BF16 LoRA/smooth tensors, "
+                         f"got {torch_dtype}.")
+      constructor_kwargs = {
+        "stages": int(svdq_kwargs.get("packed_a4_stages", 2)),
+        "inner_group": int(svdq_kwargs.get("packed_a4_inner_group", 4)),
+      } if precision in ("w1a4", "w2a4", "w3a4") else {}
+      quantized_module = linear_type(
+        in_features=float_module.in_features,
+        out_features=float_module.out_features,
         rank=rank,
         bias=float_module.bias is not None,
-        precision=precision,
-        runtime_kernel=svdq_kwargs["runtime_kernel"],
-        lora_layout=svdq_kwargs.get("lora_layout"),
         torch_dtype=torch_dtype,
         device=load_device,
-        tp_spec=tp_spec,
+        **constructor_kwargs,
       )
-      if ".norm" in layer_name:
-        quantized_module.mark_replicate()
-    incompatible = quantized_module.load_state_dict(local_layer_state_dict, strict=True)
-    if incompatible.missing_keys or incompatible.unexpected_keys:
-      raise RuntimeError(
-        f"Unexpected SVDQ PTQ state_dict mismatch for {layer_name!r}: "
-        f"missing={incompatible.missing_keys}, unexpected={incompatible.unexpected_keys}.")
+      local_layer_state_dict = layer_state_dict
+    else:
+      local_layer_state_dict = SVDQW4A4ShardLinear.shard_for_load(layer_state_dict, tp_spec)
+      if tp_spec is None:
+        quantized_module = SVDQW4A4Linear.from_linear(
+          float_module,
+          rank=rank,
+          precision=precision,
+          runtime_kernel=svdq_kwargs["runtime_kernel"],
+          lora_layout=svdq_kwargs.get("lora_layout"),
+          torch_dtype=torch_dtype,
+          device=load_device,
+        )
+      else:
+        quantized_module = SVDQW4A4ShardLinear(
+          in_features=int(local_weight.shape[1]),
+          out_features=int(local_weight.shape[0]),
+          rank=rank,
+          bias=float_module.bias is not None,
+          precision=precision,
+          runtime_kernel=svdq_kwargs["runtime_kernel"],
+          lora_layout=svdq_kwargs.get("lora_layout"),
+          torch_dtype=torch_dtype,
+          device=load_device,
+          tp_spec=tp_spec,
+        )
+        if ".norm" in layer_name:
+          quantized_module.mark_replicate()
+    quantized_module.load_state_dict(local_layer_state_dict, strict=True)
 
     if layer_name == "":
       module = quantized_module
@@ -1809,4 +1698,4 @@ def load_svdq(
   return module
 
 
-__all__ = ["load_svdq", "quantize_svdq_dq", "quantize_svdq_ptq", "SVDQPTQCalibrator"]
+__all__ = ["load_svdq", "SVDQPTQCalibrator"]

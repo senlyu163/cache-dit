@@ -107,7 +107,7 @@ def test_dispatch_attention_fn_legacy_parallel_config_alias_is_normalized(monkey
     rotate_method="p2p",
     mesh=None,
     ulysses_anything=False,
-    ulysses_float8=False,
+    quant_communicate_kwargs={},
     ulysses_async=False,
     extra_kwargs=None,
   )
@@ -149,7 +149,7 @@ def test_diffusers_bridge_translates_parallel_config_to_cp_config(monkeypatch):
     rotate_method="p2p",
     mesh=None,
     ulysses_anything=False,
-    ulysses_float8=False,
+    quant_communicate_kwargs={},
     ulysses_async=False,
     extra_kwargs=None,
   )
@@ -203,7 +203,7 @@ def test_diffusers_bridge_registers_cache_dit_flash_backend(monkeypatch):
     rotate_method="p2p",
     mesh=None,
     ulysses_anything=False,
-    ulysses_float8=False,
+    quant_communicate_kwargs={},
     ulysses_async=False,
     extra_kwargs=None,
   )
@@ -300,3 +300,13 @@ def test_diffusers_bridge_sage_backend_accepts_attn_mask_keyword(monkeypatch):
       value,
       attn_mask=torch.ones(2, 5, 5),
     )
+
+
+def test_diffusers_bridge_sol_attn_rejects_ring_without_dropping_cp_config():
+  _register_cache_dit_attn_backends_to_diffusers()
+  backend_fn = _AttentionBackendRegistry._backends[AttentionBackendName("sol_attn")]
+  cp_config = _ContextParallelConfig(ring_degree=2, ulysses_degree=1)
+  query = torch.randn(1, 64, 1, 128, dtype=torch.bfloat16)
+
+  with pytest.raises(NotImplementedError, match="pure Ulysses"):
+    backend_fn(query, query, query, _parallel_config=cp_config)

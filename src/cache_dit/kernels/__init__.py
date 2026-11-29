@@ -1,6 +1,24 @@
 """Public CUDA operator APIs provided by Cache-DiT."""
 
 from .attn import fused_merge_attn_states
+from .ulysses import ulysses_fN_o_permute_dequant
+from .ulysses import ulysses_fN_o_permute_quant
+from .ulysses import ulysses_fN_per_token_dequant
+from .ulysses import ulysses_fN_per_token_quant
+from .ulysses import ulysses_fN_qkv_permute_dequant
+from .ulysses import ulysses_fN_qkv_permute_quant
+from .ulysses import ulysses_fp4_o_permute_dequant
+from .ulysses import ulysses_fp4_o_permute_quant
+from .ulysses import ulysses_fp4_per_token_dequant
+from .ulysses import ulysses_fp4_per_token_quant
+from .ulysses import ulysses_fp4_qkv_permute_dequant
+from .ulysses import ulysses_fp4_qkv_permute_quant
+from .ulysses import ulysses_fp6_o_permute_dequant
+from .ulysses import ulysses_fp6_o_permute_quant
+from .ulysses import ulysses_fp6_per_token_dequant
+from .ulysses import ulysses_fp6_per_token_quant
+from .ulysses import ulysses_fp6_qkv_permute_dequant
+from .ulysses import ulysses_fp6_qkv_permute_quant
 from .ulysses import ulysses_fp8_o_permute_dequant
 from .ulysses import ulysses_fp8_o_permute_quant
 from .ulysses import ulysses_fp8_per_token_dequant
@@ -36,8 +54,34 @@ from .models import qwen_image21_qk_norm_rope
 from .models import qwen_image21_silu_mul
 from .svdquant import svdq_gemm_w4a4
 from .svdquant import svdq_quantize_w4a4
+from .svdquant import svdq_gemm_w8a8
+from .svdquant import svdq_quantize_w8a8
+from .svdquant import svdq_gemm_w4a8
+from .svdquant import svdq_gemm_w6a6
+from .svdquant import expand_wna4
+from .svdquant import svdq_gemm_wna4
+from .svdquant import svdq_quantize_w4a8
+from .svdquant import svdq_quantize_w6a6
 
 __all__ = [
+  "ulysses_fN_o_permute_quant",
+  "ulysses_fN_o_permute_dequant",
+  "ulysses_fN_per_token_quant",
+  "ulysses_fN_per_token_dequant",
+  "ulysses_fN_qkv_permute_quant",
+  "ulysses_fN_qkv_permute_dequant",
+  "ulysses_fp4_o_permute_quant",
+  "ulysses_fp4_o_permute_dequant",
+  "ulysses_fp4_per_token_quant",
+  "ulysses_fp4_per_token_dequant",
+  "ulysses_fp4_qkv_permute_quant",
+  "ulysses_fp4_qkv_permute_dequant",
+  "ulysses_fp6_o_permute_quant",
+  "ulysses_fp6_o_permute_dequant",
+  "ulysses_fp6_per_token_quant",
+  "ulysses_fp6_per_token_dequant",
+  "ulysses_fp6_qkv_permute_quant",
+  "ulysses_fp6_qkv_permute_dequant",
   "ulysses_fp8_o_permute_quant",
   "ulysses_fp8_o_permute_dequant",
   "ulysses_fp8_per_token_quant",
@@ -74,4 +118,12 @@ __all__ = [
   "flux3_klein_gated_residual_split",
   "svdq_quantize_w4a4",
   "svdq_gemm_w4a4",
+  "svdq_gemm_w8a8",
+  "svdq_quantize_w8a8",
+  "svdq_gemm_w4a8",
+  "svdq_gemm_w6a6",
+  "svdq_gemm_wna4",
+  "expand_wna4",
+  "svdq_quantize_w4a8",
+  "svdq_quantize_w6a6",
 ]

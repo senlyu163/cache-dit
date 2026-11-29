@@ -41,6 +41,15 @@ __device__ float from_fp8(uint8_t value) {
   return __half2float(static_cast<__half>(raw));
 }
 
+__device__ void to_fp8x2(float first, float second, uint8_t* output) {
+  const float2 clipped = {fminf(fmaxf(first, -kFp8Max), kFp8Max),
+                          fminf(fmaxf(second, -kFp8Max), kFp8Max)};
+  const __half2_raw halves = __float22half2_rn(clipped);
+  const __nv_fp8x2_storage_t packed = __nv_cvt_halfraw2_to_fp8x2(halves, __NV_SATFINITE, __NV_E4M3);
+  output[0] = packed & 0xff;
+  output[1] = packed >> 8;
+}
+
 __device__ bool is_aligned_16(const void* pointer) {
   return reinterpret_cast<uintptr_t>(pointer) % 16 == 0;
 }
@@ -80,11 +89,18 @@ __device__ void load_fp8_pack(const uint8_t* input, uint8_t* values) {
   }
 }
 
+// kPackSize is exactly eight bytes, so an aligned uint2 is the natural register/store container.
+// A uint4 spans two packs and is not inherently faster: warp transaction counts depend on lane
+// addresses and active masks, not just per-thread store width. For D=128/G16 QKV quant, using one
+// uint2 instead of two u32 stores reduced global-store sectors 393216 -> 196608 and requests
+// 86016 -> 61440, with nsys 6.208 -> 6.048 us. Other shapes keep the 4/2/1-byte fallbacks below.
+// Do not generalize this to loads: a uint2 dequant-load experiment increased registers 40 -> 72
+// and nsys 3.392 -> 4.480 us, so load/store widths must be profiled independently.
 __device__ void store_fp8_pack(uint8_t* output, const uint8_t* values) {
-  if (is_aligned_16(output)) {
-    uint4 pack;
+  if (reinterpret_cast<uintptr_t>(output) % 8 == 0) {
+    uint2 pack;
     std::memcpy(&pack, values, sizeof(pack));
-    *reinterpret_cast<uint4*>(output) = pack;
+    *reinterpret_cast<uint2*>(output) = pack;
   } else if (reinterpret_cast<uintptr_t>(output) % 4 == 0) {
 #pragma unroll
     for (int i = 0; i < kPackSize / 4; ++i) {
@@ -134,8 +150,9 @@ __device__ void quantize_row(const __nv_bfloat16* input, uint8_t* output, int64_
       uint8_t quantized[kPackSize];
       load_bf16_pack(input + d, values);
 #pragma unroll
-      for (int i = 0; i < kPackSize; ++i) {
-        quantized[i] = to_fp8(__bfloat162float(values[i]) * inv_scale);
+      for (int i = 0; i < kPackSize; i += 2) {
+        to_fp8x2(__bfloat162float(values[i]) * inv_scale,
+                 __bfloat162float(values[i + 1]) * inv_scale, quantized + i);
       }
       store_fp8_pack(output + d, quantized);
     }
@@ -147,9 +164,9 @@ __device__ void quantize_row(const __nv_bfloat16* input, uint8_t* output, int64_
 }
 
 __device__ void dequantize_row(const uint8_t* input, __nv_bfloat16* output, int64_t head_size,
-                               int lane, float scale) {
+                               int lane, float scale, int lanes_per_row = kWarpSize) {
   if (head_size % kPackSize == 0 && is_aligned_16(output)) {
-    for (int64_t d = lane * kPackSize; d < head_size; d += kWarpSize * kPackSize) {
+    for (int64_t d = lane * kPackSize; d < head_size; d += lanes_per_row * kPackSize) {
       uint8_t quantized[kPackSize];
       __nv_bfloat16 values[kPackSize];
       load_fp8_pack(input + d, quantized);
@@ -160,8 +177,213 @@ __device__ void dequantize_row(const uint8_t* input, __nv_bfloat16* output, int6
       store_bf16_pack(output + d, values);
     }
   } else {
-    for (int64_t d = lane; d < head_size; d += kWarpSize) {
+    for (int64_t d = lane; d < head_size; d += lanes_per_row) {
       output[d] = __float2bfloat16_rn(from_fp8(input[d]) * scale);
+    }
+  }
+}
+
+int64_t fp8_group_count(int64_t head_size, int64_t group_size) {
+  return group_size == 0 ? 1 : (head_size + group_size - 1) / group_size;
+}
+
+int64_t fp8_packed_min_width(int64_t head_size, int64_t group_size, int64_t scale_bytes) {
+  return head_size + fp8_group_count(head_size, group_size) * scale_bytes;
+}
+
+void check_fp8_group_size(int64_t group_size) {
+  TORCH_CHECK(group_size == 0 || group_size == 16 || group_size == 32,
+              "ulysses FP8 communication supports group_size 0 (per-token), 16, or 32");
+}
+
+__device__ float segmented_absmax(float value, int lanes_per_group) {
+  for (int offset = 1; offset < lanes_per_group; offset *= 2) {
+    value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset));
+  }
+  return value;
+}
+
+template <bool kBf16Scale>
+__device__ void write_group_scale(uint8_t* input, int64_t head_size, int64_t group, float scale) {
+  uint8_t* output = input + head_size + group * (kBf16Scale ? 2 : 4);
+  if constexpr (kBf16Scale) {
+    const __nv_bfloat16 stored_scale = __float2bfloat16_rn(scale);
+    std::memcpy(output, &stored_scale, sizeof(stored_scale));
+  } else {
+    std::memcpy(output, &scale, sizeof(scale));
+  }
+}
+
+template <bool kBf16Scale>
+__device__ float read_group_scale(const uint8_t* input, int64_t head_size, int64_t group) {
+  const uint8_t* scale_ptr = input + head_size + group * (kBf16Scale ? 2 : 4);
+  if constexpr (kBf16Scale) {
+    __nv_bfloat16 scale;
+    std::memcpy(&scale, scale_ptr, sizeof(scale));
+    return __bfloat162float(scale);
+  } else {
+    float scale;
+    std::memcpy(&scale, scale_ptr, sizeof(scale));
+    return scale;
+  }
+}
+
+template <bool kBf16Scale>
+__device__ void quantize_row_per_token(const __nv_bfloat16* input, uint8_t* output,
+                                       int64_t head_size, int64_t packed_head_size, int lane,
+                                       float epsilon, int lanes_per_row = kWarpSize) {
+  float scale = 0.0f;
+  if (head_size <= kWarpSize * kPackSize && head_size % kPackSize == 0 && is_aligned_16(input)) {
+    const int64_t d = lane * kPackSize;
+    const bool active = d < head_size;
+    __nv_bfloat16 values[kPackSize];
+    float absmax = 0.0f;
+    if (active) {
+      load_bf16_pack(input + d, values);
+#pragma unroll
+      for (int i = 0; i < kPackSize; ++i) {
+        absmax = fmaxf(absmax, fabsf(__bfloat162float(values[i])));
+      }
+    }
+    absmax = segmented_absmax(absmax, lanes_per_row);
+    scale = fmaxf(absmax / kFp8Max, epsilon);
+    const float inv_scale = 1.0f / scale;
+    if (active) {
+      uint8_t quantized[kPackSize];
+#pragma unroll
+      for (int i = 0; i < kPackSize; i += 2) {
+        to_fp8x2(__bfloat162float(values[i]) * inv_scale,
+                 __bfloat162float(values[i + 1]) * inv_scale, quantized + i);
+      }
+      store_fp8_pack(output + d, quantized);
+    }
+  } else {
+    const float absmax = row_absmax(input, head_size, lane);
+    scale = fmaxf(absmax / kFp8Max, epsilon);
+    quantize_row(input, output, head_size, lane, 1.0f / scale);
+  }
+  if (lane == 0) {
+    write_group_scale<kBf16Scale>(output, head_size, 0, scale);
+  }
+  constexpr int scale_bytes = kBf16Scale ? 2 : 4;
+  for (int64_t d = head_size + scale_bytes + lane; d < packed_head_size; d += lanes_per_row) {
+    output[d] = 0;
+  }
+}
+
+template <bool kBf16Scale>
+__device__ void quantize_row_groups(const __nv_bfloat16* input, uint8_t* output, int64_t head_size,
+                                    int64_t packed_head_size, int lane, int group_size,
+                                    float epsilon, int lanes_per_row = kWarpSize) {
+  const int64_t groups = (head_size + group_size - 1) / group_size;
+  if (head_size % kPackSize == 0 && is_aligned_16(input)) {
+    // Each row segment handles lanes_per_row * kPackSize elements per iteration. Group reductions
+    // stay within that segment; the XOR shuffle never crosses the independent rows in a warp.
+    const int lanes_per_group = group_size / kPackSize;
+    const int groups_per_iteration = lanes_per_row / lanes_per_group;
+    for (int64_t first_group = 0; first_group < groups; first_group += groups_per_iteration) {
+      const int lane_in_group = lane % lanes_per_group;
+      const int64_t group = first_group + lane / lanes_per_group;
+      const int64_t d = group * group_size + lane_in_group * kPackSize;
+      const bool active = group < groups && d < head_size;
+      __nv_bfloat16 values[kPackSize];
+      float absmax = 0.0f;
+      if (active) {
+        load_bf16_pack(input + d, values);
+#pragma unroll
+        for (int i = 0; i < kPackSize; ++i) {
+          absmax = fmaxf(absmax, fabsf(__bfloat162float(values[i])));
+        }
+      }
+      absmax = segmented_absmax(absmax, lanes_per_group);
+      const float scale = fmaxf(absmax / kFp8Max, epsilon);
+      const float inv_scale = 1.0f / scale;
+      if (active) {
+        uint8_t quantized[kPackSize];
+#pragma unroll
+        for (int i = 0; i < kPackSize; i += 2) {
+          to_fp8x2(__bfloat162float(values[i]) * inv_scale,
+                   __bfloat162float(values[i + 1]) * inv_scale, quantized + i);
+        }
+        store_fp8_pack(output + d, quantized);
+      }
+      if (group < groups && lane_in_group == 0) {
+        write_group_scale<kBf16Scale>(output, head_size, group, scale);
+      }
+    }
+  } else {
+    const int groups_per_iteration = lanes_per_row / group_size;
+    for (int64_t first_group = 0; first_group < groups; first_group += groups_per_iteration) {
+      const int lane_in_group = lane % group_size;
+      const int64_t group = first_group + lane / group_size;
+      const int64_t d = group * group_size + lane_in_group;
+      const bool active = group < groups && d < head_size;
+      float value = 0.0f;
+      if (active) {
+        value = __bfloat162float(input[d]);
+      }
+      const float absmax = segmented_absmax(active ? fabsf(value) : 0.0f, group_size);
+      const float scale = fmaxf(absmax / kFp8Max, epsilon);
+      if (active) {
+        output[d] = to_fp8(value * (1.0f / scale));
+      }
+      if (group < groups && lane_in_group == 0) {
+        write_group_scale<kBf16Scale>(output, head_size, group, scale);
+      }
+    }
+  }
+  constexpr int scale_bytes = kBf16Scale ? 2 : 4;
+  for (int64_t d = head_size + groups * scale_bytes + lane; d < packed_head_size;
+       d += lanes_per_row) {
+    output[d] = 0;
+  }
+}
+
+template <bool kBf16Scale>
+__device__ void dequantize_row_groups(const uint8_t* input, __nv_bfloat16* output,
+                                      int64_t head_size, int lane, int group_size,
+                                      int lanes_per_row = kWarpSize) {
+  const int shuffle_lane = threadIdx.x % kWarpSize;
+  const int64_t groups = (head_size + group_size - 1) / group_size;
+  if (head_size % kPackSize == 0 && is_aligned_16(output)) {
+    const int lanes_per_group = group_size / kPackSize;
+    const int groups_per_iteration = lanes_per_row / lanes_per_group;
+    for (int64_t first_group = 0; first_group < groups; first_group += groups_per_iteration) {
+      const int lane_in_group = lane % lanes_per_group;
+      const int64_t group = first_group + lane / lanes_per_group;
+      const int64_t d = group * group_size + lane_in_group * kPackSize;
+      const bool active = group < groups && d < head_size;
+      float scale = 0.0f;
+      if (group < groups && lane_in_group == 0) {
+        scale = read_group_scale<kBf16Scale>(input, head_size, group);
+      }
+      scale = __shfl_sync(0xffffffff, scale, shuffle_lane - lane_in_group);
+      if (active) {
+        uint8_t quantized[kPackSize];
+        __nv_bfloat16 values[kPackSize];
+        load_fp8_pack(input + d, quantized);
+#pragma unroll
+        for (int i = 0; i < kPackSize; ++i) {
+          values[i] = __float2bfloat16_rn(from_fp8(quantized[i]) * scale);
+        }
+        store_bf16_pack(output + d, values);
+      }
+    }
+  } else {
+    const int groups_per_iteration = lanes_per_row / group_size;
+    for (int64_t first_group = 0; first_group < groups; first_group += groups_per_iteration) {
+      const int lane_in_group = lane % group_size;
+      const int64_t group = first_group + lane / group_size;
+      const int64_t d = group * group_size + lane_in_group;
+      const bool active = group < groups && d < head_size;
+      float scale = 0.0f;
+      if (group < groups && lane_in_group == 0) {
+        scale = read_group_scale<kBf16Scale>(input, head_size, group);
+      }
+      scale = __shfl_sync(0xffffffff, scale, shuffle_lane - lane_in_group);
+      if (active) {
+        output[d] = __float2bfloat16_rn(from_fp8(input[d]) * scale);
+      }
     }
   }
 }

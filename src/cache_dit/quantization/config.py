@@ -9,7 +9,56 @@ from ..logger import init_logger
 
 logger = init_logger(__name__)
 
-_SVDQ_QUANT_TYPE_PATTERN = re.compile(r"^(svdq_(?:int4|nvfp4))_r(\d+)(_dq)?$")
+_SVDQ_QUANT_TYPE_PATTERN = re.compile(
+  r"^(svdq_(?:int4|nvfp4|fp8|w4a8|w6a6|fp6|w1a4|w2a4|w3a4))_r(\d+)(_dq)?$")
+# W1/W2 spend less on the residual code, so they accept rank512 to recover accuracy. W3 does not.
+_SVDQ_PACKED_A4_RANKS = {
+  "w1a4": (0, 32, 64, 128, 256, 512),
+  "w2a4": (0, 32, 64, 128, 256, 512),
+  "w3a4": (0, 32, 64, 128),
+}
+# Ranks exposed by the example CLI for each SVDQ DQ family; PTQ types are not offered on the CLI.
+_SVDQ_DQ_RANKS = {
+  "int4": (32, 64, 128, 256),
+  "nvfp4": (32, 64, 128, 256),
+  "fp8": (32, 64, 128),
+  "w4a8": (32, 64, 128),
+  "fp6": (32, 64, 128),
+}
+SVDQ_DQ_QUANT_TYPES = tuple(
+  [f"svdq_{precision}_r{rank}_dq" for precision, ranks in _SVDQ_DQ_RANKS.items()
+   for rank in ranks] + [
+     f"svdq_{precision}_r{rank}_dq" for precision, ranks in _SVDQ_PACKED_A4_RANKS.items()
+     for rank in ranks if rank
+   ])
+# Online (TorchAO or cache-dit native) types that need no SVDQuant extension.
+ONLINE_QUANT_TYPES = (
+  "float8_per_row",
+  "float8_per_tensor",
+  "float8_per_block",
+  "float8_weight_only",
+  "nvfp4",
+  "nvfp4_weight_only",
+  "mxfp4_weight_only",
+  "int8_per_row",
+  "int8_per_tensor",
+  "int8_weight_only",
+  "int4_weight_only",
+)
+TRANSFORMER_QUANT_TYPES = ONLINE_QUANT_TYPES + SVDQ_DQ_QUANT_TYPES + ("bitsandbytes_4bit", )
+# Text encoders are quantized online after loading (or by bitsandbytes at load time); low-bit and
+# SVDQ runtimes are transformer-only.
+TEXT_ENCODER_QUANT_TYPES = (
+  "float8_per_row",
+  "float8_per_tensor",
+  "float8_per_block",
+  "float8_weight_only",
+  "int8_per_row",
+  "int8_per_tensor",
+  "int8_weight_only",
+  "int4_weight_only",
+  "bitsandbytes_4bit",
+)
 _SVDQ_CALIBRATE_PRECISIONS = ("low", "medium", "high")
 _SVDQ_RUNTIME_KERNELS = ("native", "cute", "tilelang", "flashinfer", "flashinfer+cute-dsl",
                          "flashinfer+cutlass-sm120")
@@ -163,6 +212,17 @@ _SVDQ_KWARGS_DEFAULTS: dict[str, Any] = {
   # The default value is 0, which disables refinement and keeps the original
   # one-shot SVD behavior.
   "svd_refine_iters": 0,
+  # Number of weight scale stages for packed W1/W2/W3. W1/W2 resolve an omitted
+  # value to 3 because their 2/4-level codebooks require the extra local
+  # exponent to reach usable precision; stage 3 is a precision requirement, not
+  # an optional tuning knob. W3's 3-bit codebook already has eight signed levels
+  # and is accurate enough, so its default remains 2 to save memory. Passing 3
+  # for W3 opts into a per-8 one-bit table selector (+0.125 bit/weight).
+  "packed_a4_stages": 2,
+  # Number of consecutive K elements that share one three-stage exponent.
+  # 4 is the original layout; 2 doubles the exponent bytes for finer local
+  # range and is available for W1/W2 only when packed_a4_stages == 3.
+  "packed_a4_inner_group": 4,
 }
 
 
@@ -170,7 +230,11 @@ def _parse_svdq_quant_type(quant_type: str) -> tuple[str, int, bool]:
   match = _SVDQ_QUANT_TYPE_PATTERN.fullmatch(quant_type)
   if match is None:
     raise ValueError("SVDQ currently supports quant_type in the form `svdq_int4_r{rank}`, "
-                     "`svdq_int4_r{rank}_dq`, `svdq_nvfp4_r{rank}`, or `svdq_nvfp4_r{rank}_dq`, "
+                     "`svdq_int4_r{rank}_dq`, `svdq_nvfp4_r{rank}`, `svdq_nvfp4_r{rank}_dq`, "
+                     "`svdq_fp8_r{rank}`, `svdq_fp8_r{rank}_dq`, `svdq_w4a8_r{rank}`, "
+                     "`svdq_fp6_r{rank}`, `svdq_w6a6_r{rank}`, "
+                     "`svdq_w1a4_r{rank}`, `svdq_w2a4_r{rank}`, `svdq_w3a4_r{rank}`, "
+                     "or their `_dq` forms, "
                      f"got {quant_type!r}.")
   return match.group(1), int(match.group(2)), match.group(3) == "_dq"
 
@@ -274,6 +338,22 @@ def _resolve_svdq_non_negative_int(key: str, value: Any) -> int:
   return value
 
 
+def _resolve_svdq_packed_a4_stages(key: str, value: Any) -> int:
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(f"svdq_kwargs[{key!r}] must be an int, got {type(value)}.")
+  if value not in (2, 3):
+    raise ValueError(f"svdq_kwargs[{key!r}] must be 2 or 3, got {value}.")
+  return value
+
+
+def _resolve_svdq_packed_a4_inner_group(key: str, value: Any) -> int:
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(f"svdq_kwargs[{key!r}] must be an int, got {type(value)}.")
+  if value not in (2, 4):
+    raise ValueError(f"svdq_kwargs[{key!r}] must be 2 or 4, got {value}.")
+  return value
+
+
 def _resolve_svdq_positive_float(key: str, value: Any) -> float:
   if isinstance(value, bool) or not isinstance(value, (int, float)):
     raise TypeError(f"svdq_kwargs[{key!r}] must be a float, got {type(value)}.")
@@ -367,6 +447,8 @@ def _resolve_svdq_kwargs(svdq_kwargs: Optional[Dict[str, Any]]) -> Dict[str, Any
     "few_shot_auto_compile": _resolve_svdq_bool_kwarg,
     "fused_mlp": _resolve_svdq_bool_kwarg,
     "svd_refine_iters": _resolve_svdq_non_negative_int,
+    "packed_a4_stages": _resolve_svdq_packed_a4_stages,
+    "packed_a4_inner_group": _resolve_svdq_packed_a4_inner_group,
   }
   for key, value in svdq_kwargs.items():
     resolved[key] = validators[key](key, value)
@@ -590,7 +672,7 @@ class QuantizeConfig:
         raise ValueError(
           "The cache-dit quantization backend supports SVDQuant, three FP8 types and NVFP4; "
           f"supported types are {sorted(_CACHE_DIT_ONLINE_TYPES)} (MXFP4 is weight-only). "
-          f"Got {self.quant_type!r}. Use --quantize-backend torchao for other quantization "
+          f"Got {self.quant_type!r}. Use --quantize-params backend=torchao for other quantization "
           "types.")
       if self.calibrate_fn is not None or self.serialize_to is not None:
         raise ValueError("cache-dit native FP8/NVFP4 is online-only; calibrate_fn and serialize_to "
@@ -611,7 +693,12 @@ class QuantizeConfig:
 
     # Validate SVDQuant PTQ workflow configuration
     if self.is_svdq():
-      _parse_svdq_quant_type(self.quant_type)
+      _, svdq_rank, _ = _parse_svdq_quant_type(self.quant_type)
+      packed_ranks = _SVDQ_PACKED_A4_RANKS.get(_get_svdq_precision(self.quant_type))
+      if packed_ranks is not None and svdq_rank not in packed_ranks:
+        raise ValueError(f"SVDQ-{_get_svdq_precision(self.quant_type).upper()} supports rank "
+                         f"{packed_ranks}, got {svdq_rank}.")
+      precision = _get_svdq_precision(self.quant_type)
       if self.components_to_quantize is not None:
         raise ValueError("components_to_quantize is not supported for SVDQuant PTQ yet.")
       if self.precision_plan is not None:
@@ -619,6 +706,41 @@ class QuantizeConfig:
       if self.per_tensor_fallback is not True:
         raise ValueError("per_tensor_fallback is not supported for SVDQuant PTQ yet.")
       self.svdq_kwargs = _resolve_svdq_kwargs(self.svdq_kwargs)
+      stages_unspecified = raw_svdq_kwargs is None or "packed_a4_stages" not in raw_svdq_kwargs
+      if precision in ("w1a4", "w2a4") and stages_unspecified:
+        self.svdq_kwargs["packed_a4_stages"] = 3
+      if self.svdq_kwargs["packed_a4_stages"] == 3 and precision not in ("w1a4", "w2a4", "w3a4"):
+        raise ValueError("svdq_kwargs['packed_a4_stages'] = 3 is only supported for "
+                         "W1A4/W2A4/W3A4.")
+      if self.svdq_kwargs["packed_a4_inner_group"] == 2 and precision not in ("w1a4", "w2a4"):
+        raise ValueError("svdq_kwargs['packed_a4_inner_group'] = 2 is only supported for "
+                         "W1A4/W2A4.")
+      if self.svdq_kwargs["packed_a4_inner_group"] == 2 and self.svdq_kwargs[
+          "packed_a4_stages"] != 3:
+        raise ValueError("svdq_kwargs['packed_a4_inner_group'] = 2 requires "
+                         "svdq_kwargs['packed_a4_stages'] = 3.")
+      if precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
+        unsupported = {
+          "runtime_kernel": None,
+          "lora_layout": None,
+          "fused_mlp": False,
+          "layerwise_offload": False,
+          "offload_quantized_layers_to_cpu": False,
+          "defer_move_to_execution_device": False,
+          "few_shot_auto_compile": False,
+          "svd_refine_iters": 0,
+          "streaming": True,
+          "activation_buffer_flush_sample_count": 1,
+          "activation_buffer_flush_cpu_bytes": None,
+        }
+        for key, default in unsupported.items():
+          if precision == "w1a4" and key == "few_shot_auto_compile":
+            # Experimental packed few-shot path: defer the compile until the controller has
+            # materialized the W1 layers.
+            continue
+          if self.svdq_kwargs[key] != default:
+            raise ValueError(f"svdq_kwargs[{key!r}]={self.svdq_kwargs[key]!r} is not supported "
+                             f"for SVDQ-{precision.upper()}; leave it at its default value.")
       runtime_kernel = self.svdq_kwargs["runtime_kernel"] or ""
       is_flashinfer = runtime_kernel.startswith("flashinfer")
       if runtime_kernel == "cute" and _get_svdq_precision(self.quant_type) == "int4":
@@ -680,7 +802,8 @@ class QuantizeConfig:
             "SVDQuant PTQ currently only supports svdq_kwargs['smooth_strategy'] = 'activation'.")
         if self.calibrate_fn is None:
           raise ValueError("calibrate_fn must be set for SVDQuant PTQ workflow.")
-        if self.serialize_to is None:
+        if self.serialize_to is None and _get_svdq_precision(
+            self.quant_type) not in ("fp8", "w1a4", "w2a4", "w3a4"):
           raise ValueError("serialize_to must be set for SVDQuant PTQ workflow.")
       if self.serialize_to is not None:
         normalized_filename = f"{self.quant_type}.safetensors"

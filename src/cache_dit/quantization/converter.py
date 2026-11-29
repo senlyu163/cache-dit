@@ -23,6 +23,7 @@ import sys
 import torch
 
 from ..logger import init_logger
+from ..cli.params import pairs_parser, resolve_param_pairs, SVDQ_PARAM_SPECS
 from ..utils import assign_transformer, resolve_transformer
 
 logger = init_logger(__name__)
@@ -49,8 +50,8 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     "--quant-type",
     type=str,
     required=True,
-    help="SVDQ quant type, e.g. 'svdq-int4-r128-dq', 'svdq_int4_r128_dq', "
-    "'svdq-nvfp4-r128-dq', or 'svdq_nvfp4_r128_dq'. Currently only DQ types "
+    help="SVDQ quant type, e.g. 'svdq-int4-r128-dq', 'svdq-nvfp4-r128-dq', "
+    "'svdq-fp8-r128-dq', or 'svdq-w4a8-r128-dq' (underscores are also accepted). Only DQ types "
     "(ending with '_dq') are supported.",
   )
   parser.add_argument(
@@ -67,29 +68,11 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     help="Device to run quantization on.",
   )
   parser.add_argument(
-    "--svdq-smooth-strategy",
-    type=str,
+    "--svdq-params",
+    type=pairs_parser("--svdq-params", "'smooth_strategy=weight_inv'"),
     default=None,
-    choices=("identity", "weight", "weight_inv", "few_shot"),
-    help="SVDQ DQ smooth strategy. Defaults to 'identity' when not set.",
-  )
-  parser.add_argument(
-    "--svdq-calibrate-precision",
-    type=str,
-    default="low",
-    choices=("low", "medium", "high"),
-    help="Precision plan for SVDQ calibration math and low-rank decomposition.",
-  )
-  parser.add_argument(
-    "--svdq-runtime-kernel",
-    type=str,
-    default=None,
-    choices=("native", "cute", "tilelang", "flashinfer", "flashinfer+cute-dsl",
-             "flashinfer+cutlass-sm120"),
-    help=("SVDQ GEMM family. Default: auto (native for INT4 and NVFP4). The flashinfer runtimes "
-          "are comparison runtimes that derive their pack from the checkpoint at load time; bare "
-          "'flashinfer' maps to 'flashinfer+cutlass-sm120'. 'tilelang' targets SM100-family GPUs "
-          "such as Jetson Thor."),
+    help="SVDQuant options as a comma separated key=value list, e.g. "
+    "'smooth_strategy=weight_inv,runtime_kernel=cute'.",
   )
   parser.add_argument(
     "--verbose",
@@ -129,6 +112,10 @@ def entrypoint(argv: list[str] | None = None) -> None:
       args.quant_type,
     )
     sys.exit(1)
+  if quant_type.startswith(("svdq_fp8_", "svdq_w4a8_", "svdq_w1a4_", "svdq_w2a4_",
+                            "svdq_w3a4_")) and args.torch_dtype != "bfloat16":
+    logger.error("SVDQ %s requires --torch-dtype bfloat16, got %r.", quant_type, args.torch_dtype)
+    sys.exit(1)
 
   from diffusers import DiffusionPipeline
 
@@ -148,12 +135,11 @@ def entrypoint(argv: list[str] | None = None) -> None:
   logger.info("Pipeline loaded: %s", type(pipe).__name__)
 
   # --- Build quantization config ---
-  svdq_kwargs = {
-    "calibrate_precision": args.svdq_calibrate_precision,
-    "runtime_kernel": args.svdq_runtime_kernel,
-  }
-  if args.svdq_smooth_strategy is not None:
-    svdq_kwargs["smooth_strategy"] = args.svdq_smooth_strategy
+  try:
+    svdq_kwargs = resolve_param_pairs(args.svdq_params, SVDQ_PARAM_SPECS, "--svdq-params")
+  except ValueError as e:
+    logger.error("%s", e)
+    sys.exit(1)
 
   save_dir = os.path.abspath(args.save_dir)
   config = QuantizeConfig(
