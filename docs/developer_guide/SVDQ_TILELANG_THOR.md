@@ -1,6 +1,6 @@
 # SVDQuant W4A4 NVFP4 的 TileLang 实现（Jetson Thor）
 
-本文记录在 Jetson Thor T5000 上用 TileLang 实现 SVDQuant W4A4 NVFP4 算子的工作：动机、硬件测量、设计思路、具体实现、与本项目手写 CuTe / CUTLASS 算子的对比结果，以及 TileLang CUDA 后端与 CuTeDSL 后端的对比。代码位于 `src/cache_dit/kernels/_tilelang/`，基准与调优工具位于 `bench/kernels/tilelang/`、`tools/tilelang/`。
+本文记录在 Jetson Thor T5000 上用 TileLang 实现 SVDQuant W4A4 NVFP4 算子的工作：动机、硬件测量、设计思路、具体实现、与本项目手写 CuTe / CUTLASS 算子的对比结果、TileLang CUDA 后端与 CuTeDSL 后端的对比，以及迁移到其他项目时如何为新 shape 调优。代码位于 `src/cache_dit/kernels/_tilelang/`，基准与调优工具位于 `bench/kernels/tilelang/`、`tools/tilelang/`。
 
 ## 1. 背景与目标
 
@@ -104,9 +104,11 @@ out  = bf16( alpha * wcscales[n] * (A_q @ W_q^T) + D @ L1^T + bias[n] )
 
 ### 3.5 Thor 自动调优
 
-`tools/tilelang/autotune_svdq_thor.py` 在真实的推理条件下测量：多个独立层（各自的权重和输入，不常驻 L2）轮流执行，GEMM 紧跟在自己的量化器之后。对量化器和 GEMM 的配置做坐标下降：先在默认 GEMM 下选量化器，再在最优量化器下选 GEMM，最后再选一次量化器。这样选出的是"量化 + GEMM"端到端最快的组合，而不是各自孤立最快的组合；两者确实不同，例如量化器的 `evict_last` 单独测更慢，端到端却快 14%。
+`cache_dit.kernels._tilelang.autotune`（命令行 `cache-dit-svdq-autotune`）在接近推理的条件下测量：多个独立层（各自的激活、权重和输出）轮流执行，层数取到轮换的总数据量和其中的权重都至少是 L2 的 3 倍，这样一个层再次运行时，它上一次留在 L2 里的数据已经被换出，与模型里两次调用之间隔着许多别的层的情况一致。GEMM 紧跟在自己的量化器之后运行；每个候选配置录成一张 CUDA graph，同一 shape 的所有候选轮流重放，每次计时前用一次只读遍历把 L2 换成干净数据，取中位数。
 
-结果写入 `src/cache_dit/kernels/_tilelang/configs/thor_sm110.json`，键为 `kind|N|K|R|M-bucket`；没有条目的形状使用 `_tuning.py` 中由同一组测量推出的规则。
+搜索分三步，目标都是"量化 + GEMM"的总时间：先在默认量化器下比较所有 GEMM 候选；再用各 shape 最快的 GEMM 比较量化器候选，同一个量化器 shape（M、K、rank 相同）被多个 GEMM 使用时，按各 shape 的调用次数加权求和；最后把默认组合与"默认量化器 + 前 3 名 GEMM""选中的量化器 + 前 3 名 GEMM"放在同一批里重测，取加权总时间最短的一组。两者确实可能不同，例如量化器的 `evict_last` 单独测更慢，端到端却快 14%。每个候选的输出都与默认配置的输出比较，默认配置本身先与 PyTorch 参考结果比较，结果不一致的候选不会被选中。
+
+调优结果写入调优表，键为 `kind|N|K|R|M`，M 是调优时的 token 数；cache-dit 自带 Thor 表 `src/cache_dit/kernels/_tilelang/configs/thor_sm110.json`。查表时取同一 `(kind, N, K, rank)` 下 M 最接近（按对数）的条目，且只在 M 相差不超过 2 倍时使用；其余情况使用 `_tuning.py` 中由同一组测量推出的规则。为新项目调优的方法见第 7 节。
 
 ## 4. 优化过程
 
@@ -222,7 +224,66 @@ TileLang 0.1.15 除了 CUDA 后端（生成 CUDA C++，nvcc 编译）还有 CuTe
 
 在 Thor 上，这两个内核用两个后端得到逐位相同的结果，端到端性能相同（±2%），没有哪个后端或组合稳定更快。因此默认保持 CUDA 后端：它不需要额外依赖（项目环境的 cutlass-dsl 版本低于 CuTeDSL 后端的要求），不需要进程内修正，helper 也保持为普通 C++。CuTeDSL 后端可以作为备选（冷编译快约 1.5 倍），但在 Thor 上必须带上 6.1 节的修正，其中对端 arrive 的修正决定了 2-CTA GEMM 是否慢 16–31%。
 
-## 7. 使用与复现
+## 7. 在新项目上使用：针对新 shape 调优
+
+内核按 `(M, N, K, rank)` 编译，最优的启动配置（tile 顺序、面板宽度、2-CTA 或 cluster、流水级数、L2 策略、量化器的 stage 宽度和 CTA 数）也随 shape 变化。迁移到其他模型时，按下面三步为它的 shape 调优。
+
+### 7.1 收集 shape
+
+M 是每次调用的 token 数（batch × 序列长度），N、K 是线性层的输出、输入维度。可以直接列出，也可以录一次真实推理：在 `record_shapes()` 里运行的每次 TileLang SVDQ GEMM 都会被记下 shape 和调用次数，调用次数在调优时作为权重。
+
+```python
+from cache_dit.kernels._tilelang.autotune import record_shapes, tune
+
+with record_shapes() as rec:
+  pipe(prompt, height=1024, width=1024)   # 任意一次 eager 推理（每种分辨率 / batch 各跑一次）
+rec.save("svdq_shapes.json")               # 可选，供命令行使用
+```
+
+CUDA graph 重放不执行 Python，不会被记录；录制时请用 eager 模式（或在捕获 graph 的那一次运行时录制）。
+
+### 7.2 调优
+
+```python
+report = tune(rec)          # 也接受 [(M, N, K, rank), ...] 或 ["4096x5120x5120:32", ...]
+print(report.table())
+```
+
+```bash
+cache-dit-svdq-autotune --shapes-file svdq_shapes.json
+cache-dit-svdq-autotune --shape 4096x5120x5120 --shape 4096x13824x5120 --shape 4096x5120x13824 --rank 32
+cache-dit-svdq-autotune --shape 4096x5120x5120:32 --show   # 查看当前会用哪个配置、来自哪里
+cache-dit-svdq-autotune --list                             # 列出当前生效的调优条目
+```
+
+候选内核先由多个子进程并行编译进 TileLang 的磁盘缓存（`--jobs`，默认为 CPU 核数的一半，最多 8 个），之后在主进程里计时。完整模式每个 shape 约有 15–35 个 GEMM 候选、8–15 个量化器候选；`--quick` 只保留约三分之一。`--trials`、`--layers`、`--limit` 控制计时次数、轮换层数和每个内核的候选数上限，`--no-write` 只报告不写表。
+
+本机实测（Jetson Thor，rank 32，与第 5 节同样的端到端口径）：
+
+| shape (MxNxK) | 默认配置 us | 调优后 us | 加速 |
+|---|---:|---:|---:|
+| 4096x5120x5120 | 705.5 | 703.6 | 1.003x |
+| 4096x13824x5120 | 1695.0 | 1550.1 | 1.093x |
+| 4096x5120x13824 | 1975.6 | 1939.7 | 1.018x |
+| 256x512x512（`--quick`） | 15.7 | 13.3 | 1.183x |
+
+前三个 shape 第一次调优用了 187 s（120 个内核，7 个编译进程）；内核已在缓存中时重跑只需 41 s。
+
+### 7.3 结果的存放和生效
+
+调优结果默认合并进本机、本 GPU 的用户表 `~/.cache/cache_dit/tilelang_svdq/<GPU>.json`（目录可用 `CACHE_DIT_TL_SVDQ_CACHE_DIR` 改），之后的进程会自动加载。`--out` / `tune(out=...)` 写到指定文件，比如放进新项目的仓库里随项目分发；用 `CACHE_DIT_TL_SVDQ_CONFIGS=/path/a.json:/path/b.json`（排在前面的优先）或 `_tuning.register_configs(path)` 启用。
+
+同一个键在多个来源中都有时，优先级从高到低为：`register_configs()` 注册的表、`CACHE_DIT_TL_SVDQ_CONFIGS` 列出的文件、用户表、cache-dit 自带的 Thor 表。每张表都记录了调优时的 GPU（计算能力和 SM 数），与当前 GPU 不符的表会被忽略，所以在别的设备上必须重新调优。
+
+### 7.4 注意事项
+
+- 调优条目也用于与调优 M 相差不超过 2 倍的 M。M 越接近调优时的值，配置越可靠，所以实际会用到的每种 token 数都应该调优一次。
+- 内核按 shape 编译：推理时每遇到一个新的 M，首次调用都要编译一次（每个内核约 7–15 s），之后从 TileLang 缓存加载。调优会把录到的 shape 用到的内核（包括有无 bias 的版本）提前编好。
+- 不支持的 shape（`N % 128`、`K % 64`、`rank % 16` 不为 0，或 rank > 256）会在调优前报错。
+- 调优时 GPU 上不要有别的进程：Thor 的 CPU 与 GPU 共用 LPDDR5X，别的负载会影响受带宽限制的内核计时；有其他 GPU 进程时调优器会给出警告。
+- cache-dit 自带的 Thor 表用 `tools/tilelang/autotune_svdq_thor.py` 更新，它与 `cache-dit-svdq-autotune` 相同，只是 `--out` 默认指向 `configs/thor_sm110.json`。
+
+## 8. 使用与复现
 
 ```python
 from cache_dit import QuantizeConfig
@@ -244,7 +305,11 @@ PYTHONPATH=.tmp/cutedsl48/nvidia_cutlass_dsl/dsl_packages:.tmp/cutedsl48:src \
     python bench/kernels/tilelang/bench_tilelang_backends.py --json .tmp/backends.json
 PYTHONPATH=.tmp/cutedsl48/nvidia_cutlass_dsl/dsl_packages:.tmp/cutedsl48:src \
     python -m pytest -q tests/kernels/test_svdquant_tilelang_cutedsl.py
-# 重新调优（写 configs/thor_sm110.json）
+# 为新 shape 调优（第 7 节；写入本机用户表，--out 可指定文件）
+PYTHONPATH=src python -m cache_dit.kernels._tilelang.autotune --shape 4096x5120x5120 --rank 32
+# 自动调优相关测试
+PYTHONPATH=src python -m pytest -q tests/kernels/test_svdquant_tilelang_autotune.py
+# 更新 cache-dit 自带的 Thor 表（configs/thor_sm110.json）
 PYTHONPATH=src python tools/tilelang/autotune_svdq_thor.py --shape 4096x3072x3072 --rank 32
 # 演示
 PYTHONPATH=src python examples/svdq_tilelang/demo_w4a4_linear.py
@@ -252,7 +317,7 @@ PYTHONPATH=src python examples/svdq_tilelang/demo_w4a4_linear.py
 
 首次调用会 JIT 编译内核（每个形状 / 配置约 10–20 秒），之后命中 TileLang 磁盘缓存（`~/.tilelang/cache`）。
 
-## 8. 限制与后续工作
+## 9. 限制与后续工作
 
 - 只支持 BF16、`rank % 16 == 0`、`N % 128 == 0`、`K % 64 == 0`；不支持 `fused_mlp` 与 GLU 门控融合。
 - **MLP 融合**的潜力最大：fc1 的 epilogue 直接输出 fc2 的 NVFP4 码、scale 与 LoRA-down 部分和，可以省掉 100 MB 的 BF16 中间结果写读（4096x12288 时），按第 2 节的带宽估算 MLP 可快约 2 倍。

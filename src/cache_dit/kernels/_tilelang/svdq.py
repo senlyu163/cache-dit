@@ -26,7 +26,7 @@ import torch
 
 from . import _layouts as L
 from ._compile import ptr
-from ._tuning import gemm_config, quant_config
+from ._tuning import gemm_config, note_gemm_launch, quant_config
 
 
 @dataclass
@@ -205,6 +205,7 @@ def _gemm_impl(qact: torch.Tensor, ascales: torch.Tensor, lora_act: torch.Tensor
   n = qweight.shape[0]
   if out is None:
     out = torch.empty(m, n, dtype=torch.bfloat16, device=qact.device)
+  note_gemm_launch(m, n, k, rank, scale is not None, bias is not None)
   cfg = gemm_config(m, n, k, rank)
   kern = gemm_w4a4_fp4(m, n, k, rank_pad, rank, scale is not None, bias is not None, **cfg)
   kern(ptr(qact), ptr(ascales), ptr(qweight), ptr(wscales),

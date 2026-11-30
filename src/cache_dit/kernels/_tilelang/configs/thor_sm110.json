@@ -1,7 +1,14 @@
 {
-  "device": "NVIDIA Thor",
-  "sms": 20,
-  "note": "written by tools/tilelang/autotune_svdq_thor.py (end-to-end quantize + GEMM timing)",
+  "version": 2,
+  "device": {
+    "name": "NVIDIA Thor",
+    "capability": [
+      11,
+      0
+    ],
+    "sms": 20
+  },
+  "note": "written by cache_dit.kernels._tilelang.autotune (end-to-end quantize + GEMM timing); keys: kind|N|K|rank|M with M = token count the entry was tuned at",
   "configs": {
     "gemm|N12288|K3072|R32|M4096": {
       "block_N": 256,
@@ -44,7 +51,7 @@
       "a_policy": null,
       "w_policy": "evict_last"
     },
-    "gemm|N3072|K3072|R32|M8192": {
+    "gemm|N3072|K3072|R32|M4608": {
       "block_N": 256,
       "num_stages": 4,
       "cta2": true,
@@ -82,7 +89,7 @@
       "x_policy": "evict_first",
       "q_policy": "evict_last"
     },
-    "quant|N0|K3072|R32|M8192": {
+    "quant|N0|K3072|R32|M4608": {
       "num_stages": 4,
       "stage_k": 256,
       "x_policy": "evict_first",
@@ -91,44 +98,44 @@
   },
   "results": {
     "gemm|N12288|K3072|R32|M4096": {
-      "e2e_us": 892.2613461812338,
-      "default_e2e_us": 938.4960333506266
+      "us": 892.2613461812338,
+      "default_us": 938.4960333506266
     },
     "gemm|N3072|K12288|R32|M4096": {
-      "e2e_us": 1285.429318745931,
-      "default_e2e_us": 1316.7706330617268
+      "us": 1285.429318745931,
+      "default_us": 1316.7706330617268
     },
     "gemm|N3072|K3072|R32|M1024": {
-      "e2e_us": 109.8639965057373,
-      "default_e2e_us": 111.88000440597534
+      "us": 109.8639965057373,
+      "default_us": 111.88000440597534
     },
     "gemm|N3072|K3072|R32|M4096": {
-      "e2e_us": 347.6159969965617,
-      "default_e2e_us": 347.6159969965617
+      "us": 347.6159969965617,
+      "default_us": 347.6159969965617
     },
-    "gemm|N3072|K3072|R32|M8192": {
-      "e2e_us": 394.1333293914795,
-      "default_e2e_us": 394.1333293914795
+    "gemm|N3072|K3072|R32|M4608": {
+      "us": 394.1333293914795,
+      "default_us": 394.1333293914795
     },
     "gemm|N9216|K3072|R32|M4096": {
-      "e2e_us": 722.2373485565186,
-      "default_e2e_us": 728.8026809692383
+      "us": 722.2373485565186,
+      "default_us": 728.8026809692383
     },
     "quant|N0|K12288|R32|M4096": {
-      "e2e_us": 1267.365296681722,
-      "default_e2e_us": 1267.365296681722
+      "us": 1267.365296681722,
+      "default_us": 1267.365296681722
     },
     "quant|N0|K3072|R32|M1024": {
-      "e2e_us": 110.81332961718242,
-      "default_e2e_us": 111.45866910616557
+      "us": 110.81332961718242,
+      "default_us": 111.45866910616557
     },
     "quant|N0|K3072|R32|M4096": {
-      "e2e_us": 886.0507011413574,
-      "default_e2e_us": 886.0507011413574
+      "us": 886.0507011413574,
+      "default_us": 886.0507011413574
     },
-    "quant|N0|K3072|R32|M8192": {
-      "e2e_us": 389.99199867248535,
-      "default_e2e_us": 389.99199867248535
+    "quant|N0|K3072|R32|M4608": {
+      "us": 389.99199867248535,
+      "default_us": 389.99199867248535
     }
   }
 }
