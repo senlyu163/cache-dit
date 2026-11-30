@@ -6,12 +6,13 @@ derived from the same measurements (see ``docs/developer_guide/SVDQ_TILELANG_THO
 
 * GEMM: 2-CTA ``cta_group::2`` 256 x 256 pair tiles (each SM receives only half of the W tile; the
   mainloop is bound by L2 -> SM bytes), 4 stages, BF16 output stored with ``evict_first``;
-* tile order: the operand that is re-streamed per panel must stay L2 resident (32 MB on Thor) while
-  the other one streams through exactly once. ``raster="n"`` (N fastest) re-streams W per M panel,
-  ``raster="m"`` re-streams A per N panel; the re-streamed operand is loaded ``evict_last`` and the
-  streamed one with the default policy (``evict_first`` there lets dirty lines of the *previous*
-  kernel outlive it);
-* producer: one persistent CTA per SM over equal unit ranges, ``x`` loaded ``evict_first``.
+* tile order: ``raster="n"`` (N fastest inside M panels) when A is the larger operand,
+  ``raster="m"`` (M fastest inside N panels of 8 tiles) when W is; W is loaded ``evict_last`` and A
+  with the default policy (the producer already left A in L2 with ``evict_last``; ``evict_first``
+  on an operand lets dirty lines of the *previous* kernel outlive it);
+* producer: one persistent CTA per SM over equal unit ranges, 256-column stages; the ``x`` stream
+  is loaded ``evict_first`` and the codes / scales are stored ``evict_last``, so the GEMM that runs
+  next reads its A operand from L2 (end to end 405 -> 348 us at 4096x3072x3072).
 """
 
 from __future__ import annotations
@@ -54,26 +55,28 @@ def config_key(kind: str, n: int, k: int, rank: int, m: int) -> str:
 
 
 def default_gemm_config(m: int, n: int, k: int, rank: int) -> dict:
-  """Heuristic GEMM config (see the module docstring)."""
+  """Heuristic GEMM config (see the module docstring), matching the tuned Thor entries."""
 
   del rank
   a_bytes = m * k // 2 * 9 // 8  # codes + scale atoms
   w_bytes = n * k // 2 * 9 // 8
-  cfg = {"block_N": 256, "num_stages": 4, "cta2": True, "out_policy": "evict_first"}
   n_tiles = ceil_div(n, 256)
   pairs = ceil_div(ceil_div(m, 128), 2)
+  cfg = {
+    "block_N": 256,
+    "num_stages": 4,
+    "cta2": True,
+    "out_policy": "evict_first",
+    "a_policy": None,
+    "w_policy": "evict_last",
+  }
   if w_bytes > a_bytes:
-    # W is the big operand: stream it once (N panels) and re-read A from L2.
-    if a_bytes <= _L2_BYTES // 2:
-      cfg.update(raster="m", swizzle=min(4, n_tiles), a_policy="evict_last", w_policy=None)
-    else:
-      cfg.update(raster="m", swizzle=n_tiles, a_policy=None, w_policy="evict_last")
+    # W is the big operand: N panels of 8 tiles, M fastest inside a panel (the panel's W stays
+    # in L2 while A is re-read per panel).
+    cfg.update(raster="m", swizzle=min(8, n_tiles))
   else:
-    # A is the big operand: stream it once (M panels) and re-read W from L2.
-    if w_bytes <= _L2_BYTES // 2:
-      cfg.update(raster="n", swizzle=min(2, pairs), a_policy=None, w_policy="evict_last")
-    else:
-      cfg.update(raster="m", swizzle=n_tiles, a_policy=None, w_policy="evict_last")
+    # A is the big operand: M panels, N fastest (W re-read per panel); long K wants wider panels.
+    cfg.update(raster="n", swizzle=min(2 if k <= 4096 else 8, pairs))
   return cfg
 
 
@@ -81,7 +84,7 @@ def default_quant_config(m: int, k: int, rank: int) -> dict:
   """Heuristic producer config."""
 
   del m, k, rank
-  return {"num_stages": 4, "x_policy": "evict_first"}
+  return {"num_stages": 4, "stage_k": 256, "x_policy": "evict_first", "q_policy": "evict_last"}
 
 
 def gemm_config(m: int, n: int, k: int, rank: int) -> dict:

@@ -176,25 +176,43 @@ def bench_shape(m, n, k, rank, args) -> dict:
     c = cyc.setdefault(name, _Cycle(nl))
     return lambda: fn(c.next())
 
+  # Every row writes into its own preallocated per-layer buffers (no allocator reuse: a buffer
+  # rewritten by the very next call would hide its DRAM write-back).
+  qbufs = [tl.alloc_quant_outputs(m, k, packs[0].rank_pad if rank else 0, dev) for _ in range(nl)]
+  ebufs = [tl.alloc_quant_outputs(m, k, packs[0].rank_pad if rank else 0, dev) for _ in range(nl)]
+  touts = [torch.empty(m, n, dtype=torch.bfloat16, device=dev) for _ in range(nl)]
+  eouts = [torch.empty(m, n, dtype=torch.bfloat16, device=dev) for _ in range(nl)]
+  bouts = [torch.empty(m, n, dtype=torch.bfloat16, device=dev) for _ in range(nl)]
+
+  def tl_e2e(i):
+    q = tl.svdq_quantize_w4a4_tilelang(xs[i], packs[i], out=ebufs[i])
+    tl.svdq_gemm_w4a4_tilelang(*q, packs[i], out=eouts[i])
+
   fns = {
-    "tilelang-quant": row("tilelang-quant", lambda i: tl.svdq_quantize_w4a4_tilelang(xs[i], packs[i])),
-    "tilelang-gemm": row("tilelang-gemm", lambda i: tl.svdq_gemm_w4a4_tilelang(*quant[i], packs[i])),
-    "tilelang-e2e": row("tilelang-e2e", lambda i: tl.svdq_linear_w4a4_tilelang(xs[i], packs[i])),
-    "bf16-linear": row("bf16-linear", lambda i: F.linear(xs[i], ws[i], bs[i])),
+    "tilelang-quant":
+    row("tilelang-quant", lambda i: tl.svdq_quantize_w4a4_tilelang(xs[i], packs[i], out=qbufs[i])),
+    "tilelang-gemm":
+    row("tilelang-gemm", lambda i: tl.svdq_gemm_w4a4_tilelang(*quant[i], packs[i], out=touts[i])),
+    "tilelang-e2e":
+    row("tilelang-e2e", tl_e2e),
+    "bf16-linear":
+    row("bf16-linear", lambda i: torch.addmm(bs[i], xs[i], ws[i].t(), out=bouts[i])),
   }
   names = {}
   # Row-major operands of the CUTLASS / cuBLASLt baselines.
   tiled = L.codes_tiled(k)
-  qa_rm = [L.untile_codes(q[0].as_strided((L.ceil_div(m, 128) * 128, k // 2), (k // 2, 1)), m)
-           if tiled else q[0] for q in quant]
+  qa_rm = [
+    L.untile_codes(q[0].as_strided((L.ceil_div(m, 128) * 128, k // 2),
+                                   (k // 2, 1)), m) if tiled else q[0] for q in quant
+  ]
   w_rm = [L.untile_codes(p.qweight, n) if tiled else p.qweight for p in packs]
   a4 = [q.view(torch.float4_e2m1fn_x2) for q in qa_rm]
   w4 = [w.view(torch.float4_e2m1fn_x2) for w in w_rm]
   sa = [q[1].view(torch.float8_e4m3fn) for q in quant]
   sb = [p.wscales.view(torch.float8_e4m3fn) for p in packs]
   fns["cublaslt-gemm"] = row(
-    "cublaslt-gemm", lambda i: torch._scaled_mm(a4[i], w4[i].t(), sa[i], sb[i],
-                                                out_dtype=torch.bfloat16))
+    "cublaslt-gemm", lambda i: torch._scaled_mm(
+      a4[i], w4[i].t(), sa[i], sb[i], out_dtype=torch.bfloat16, out=bouts[i]))
   if not args.skip_cute:
     import cute_baseline as cq
 
@@ -205,14 +223,14 @@ def bench_shape(m, n, k, rank, args) -> dict:
     xs_pad = [F.pad(x, (0, 0, 0, m_pad - m)) if m_pad != m else x for x in xs]
     cute_out = [cq.alloc_outputs(m_pad, k, rank) for _ in range(nl)]
     downs = [down_cute.contiguous() for _ in range(nl)]
-    fns["cute-quant"] = row(
-      "cute-quant", lambda i: cq.cute_quantize(xs_pad[i], sm_cute, downs[i], cute_out[i]))
+    fns["cute-quant"] = row("cute-quant",
+                            lambda i: cq.cute_quantize(xs_pad[i], sm_cute, downs[i], cute_out[i]))
   if not args.skip_cutlass:
     import cutlass_baseline as cb
 
-    _, _, up, _, b, wcs, _ = convert_svdq_nvfp4_pack_to_cute(mod.qweight, mod.wscales,
-                                                             mod.proj_up, mod.proj_down, mod.bias,
-                                                             mod.wcscales, mod.smooth_factor)
+    _, _, up, _, b, wcs, _ = convert_svdq_nvfp4_pack_to_cute(mod.qweight, mod.wscales, mod.proj_up,
+                                                             mod.proj_down, mod.bias, mod.wcscales,
+                                                             mod.smooth_factor)
     wcs32 = wcs.float().contiguous()
     outs = [torch.empty(m, n, dtype=torch.bfloat16, device=dev) for _ in range(nl)]
     lora_outs = [torch.empty(m, n, dtype=torch.bfloat16, device=dev) for _ in range(nl)]
@@ -228,8 +246,11 @@ def bench_shape(m, n, k, rank, args) -> dict:
 
     best = {}
     for kind, fn in (("cutlass-gemm", plain), ("cutlass-svdq", svdq)):
-      t = _time_rows({str(v): row(f"{kind}{v}", lambda i, v=v, fn=fn: fn(v, i))
-                      for v in range(cb.num_variants())}, nl, 3)
+      t = _time_rows(
+        {
+          str(v): row(f"{kind}{v}", lambda i, v=v, fn=fn: fn(v, i))
+          for v in range(cb.num_variants())
+        }, nl, 3)
       best[kind] = int(min(t, key=t.get))
       names[kind] = cb.variant_name(best[kind])
       fns[kind] = row(kind, lambda i, v=best[kind], fn=fn: fn(v, i))

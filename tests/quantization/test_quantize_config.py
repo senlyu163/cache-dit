@@ -113,13 +113,19 @@ def test_tilelang_config_does_not_require_native_extension(monkeypatch) -> None:
   monkeypatch.setattr(cache_dit.kernels, "cuda_ext_is_available", lambda: False)
   config = QuantizeConfig(
     quant_type="svdq_nvfp4_r32_dq",
-    svdq_kwargs={"runtime_kernel": "tilelang", "lora_layout": "row_major"},
+    svdq_kwargs={
+      "runtime_kernel": "tilelang",
+      "lora_layout": "row_major"
+    },
   )
   assert config.svdq_kwargs["runtime_kernel"] == "tilelang"
   with pytest.raises(ValueError, match="fused_mlp"):
     QuantizeConfig(
       quant_type="svdq_nvfp4_r32_dq",
-      svdq_kwargs={"runtime_kernel": "tilelang", "fused_mlp": True},
+      svdq_kwargs={
+        "runtime_kernel": "tilelang",
+        "fused_mlp": True
+      },
     )
 
 

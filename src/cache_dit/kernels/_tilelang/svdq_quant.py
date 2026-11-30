@@ -143,7 +143,7 @@ def make_quantize_w4a4(M: int,
   def quantize_w4a4(x_ptr: T.ptr, rs_ptr: T.ptr, pd_ptr: T.ptr, q_ptr: T.ptr, qs_ptr: T.ptr,
                     d_ptr: T.ptr, part_ptr: T.ptr, cnt_ptr: T.ptr):
     X = T.make_tensor(x_ptr, (M, K), bf16)
-    RS = T.make_tensor(rs_ptr, (K,), f32)
+    RS = T.make_tensor(rs_ptr, (K, ), f32)
     PD = T.make_tensor(pd_ptr, (max(rank, 16), K), bf16)
     if tiled:
       Q = T.make_tensor(q_ptr, (m_blocks * KU * BM, 128), u8)
@@ -151,8 +151,8 @@ def make_quantize_w4a4(M: int,
       Q = T.make_tensor(q_ptr, (M, K // 2), u8)
     QS = T.make_tensor(qs_ptr, (m_blocks * KA, 128), u32)
     D = T.make_tensor(d_ptr, (M, RD), bf16)
-    PART = T.make_tensor(part_ptr, (m_blocks * maxc * BM * max(rank, 16),), f32)
-    CNT = T.make_tensor(cnt_ptr, (m_blocks,), i32)
+    PART = T.make_tensor(part_ptr, (m_blocks * maxc * BM * max(rank, 16), ), f32)
+    CNT = T.make_tensor(cnt_ptr, (m_blocks, ), i32)
 
     with T.Kernel(P, threads=THREADS) as w:
       T.import_source(QUANT_HELPERS)
@@ -167,7 +167,7 @@ def make_quantize_w4a4(M: int,
         mma_done = T.alloc_barrier([1] * S)
         seg_full = T.alloc_barrier([1, 1])
         seg_free = T.alloc_barrier([128, 128])
-        flag = T.alloc_shared((1,), i32)
+        flag = T.alloc_shared((1, ), i32)
       else:
         T.annotate_layout({X_s: _sw(X_s, k_major=True)})
       if tiled:
@@ -211,11 +211,11 @@ def make_quantize_w4a4(M: int,
             o = u // KU - rb0  # segment (row block) ordinal of this CTA
             slot = o % 2
             j = i % SPU
-            first = T.if_then_else(j == 0, T.if_then_else(i == 0, 1,
-                                                          T.if_then_else(u % KU == 0, 1, 0)), 0)
-            last = T.if_then_else(j == SPU - 1,
-                                  T.if_then_else(i == cnt * SPU - 1, 1,
-                                                 T.if_then_else((u + 1) % KU == 0, 1, 0)), 0)
+            first = T.if_then_else(j == 0,
+                                   T.if_then_else(i == 0, 1, T.if_then_else(u % KU == 0, 1, 0)), 0)
+            last = T.if_then_else(
+              j == SPU - 1,
+              T.if_then_else(i == cnt * SPU - 1, 1, T.if_then_else((u + 1) % KU == 0, 1, 0)), 0)
             T.mbarrier_wait_parity(loaded[s], (i // S) & 1)
             if first == 1:
               T.mbarrier_wait_parity(seg_free[slot], ((o // 2) & 1) ^ 1)
@@ -223,18 +223,34 @@ def make_quantize_w4a4(M: int,
             for h in T.unroll(NH):
               if h == NH - 1:
                 if h == 0:
-                  T.tcgen05_gemm(X_s[s * NH + h, :, :], P_s[s * NH + h, :, :], D_tmem[slot, :, :],
-                                 transpose_B=True, mbar=mma_done[s], clear_accum=first == 1)
+                  T.tcgen05_gemm(X_s[s * NH + h, :, :],
+                                 P_s[s * NH + h, :, :],
+                                 D_tmem[slot, :, :],
+                                 transpose_B=True,
+                                 mbar=mma_done[s],
+                                 clear_accum=first == 1)
                 else:
-                  T.tcgen05_gemm(X_s[s * NH + h, :, :], P_s[s * NH + h, :, :], D_tmem[slot, :, :],
-                                 transpose_B=True, mbar=mma_done[s], clear_accum=False)
+                  T.tcgen05_gemm(X_s[s * NH + h, :, :],
+                                 P_s[s * NH + h, :, :],
+                                 D_tmem[slot, :, :],
+                                 transpose_B=True,
+                                 mbar=mma_done[s],
+                                 clear_accum=False)
               else:
                 if h == 0:
-                  T.tcgen05_gemm(X_s[s * NH + h, :, :], P_s[s * NH + h, :, :], D_tmem[slot, :, :],
-                                 transpose_B=True, mbar=None, clear_accum=first == 1)
+                  T.tcgen05_gemm(X_s[s * NH + h, :, :],
+                                 P_s[s * NH + h, :, :],
+                                 D_tmem[slot, :, :],
+                                 transpose_B=True,
+                                 mbar=None,
+                                 clear_accum=first == 1)
                 else:
-                  T.tcgen05_gemm(X_s[s * NH + h, :, :], P_s[s * NH + h, :, :], D_tmem[slot, :, :],
-                                 transpose_B=True, mbar=None, clear_accum=False)
+                  T.tcgen05_gemm(X_s[s * NH + h, :, :],
+                                 P_s[s * NH + h, :, :],
+                                 D_tmem[slot, :, :],
+                                 transpose_B=True,
+                                 mbar=None,
+                                 clear_accum=False)
             if last == 1:
               T.tcgen05_mma_arrive(seg_full[slot])
       elif tx >= 128 and tx < DRAIN0:
@@ -256,9 +272,8 @@ def make_quantize_w4a4(M: int,
               if h < NH:
                 if (_debug & 1) == 0:
                   T.call_extern("handle", f"svdq_tl_quant_row64_st<{sm}>",
-                                T.address_of(X_s[s * NH + h, 0, 0]),
-                                T.address_of(RS_s[s, h * 64]), r, j * NH + h,
-                                T.address_of(Qs[b, 0, 0]),
+                                T.address_of(X_s[s * NH + h, 0, 0]), T.address_of(RS_s[s, h * 64]),
+                                r, j * NH + h, T.address_of(Qs[b, 0, 0]),
                                 T.address_of(SFs[b, j * NH + h, (r % 32) * 4 + r // 32]),
                                 T.if_then_else(row < M, 1, 0))
             T.call_extern("handle", "svdq_tl_warp_arrive", T.address_of(quant_done[s]))
@@ -269,9 +284,11 @@ def make_quantize_w4a4(M: int,
               T.call_extern("handle", "svdq_tl_fence_async_smem")
               T.sync_threads(_QUANT_BAR, 32 * NQW)
               if (_debug & 2) == 0:
-                T.tma_copy(Qs[b, :, :], Q[(rb * KU + ku) * BM:(rb * KU + ku + 1) * BM, 0:128],
+                T.tma_copy(Qs[b, :, :],
+                           Q[(rb * KU + ku) * BM:(rb * KU + ku + 1) * BM, 0:128],
                            eviction_policy=q_policy)
-                T.tma_copy(SFs[b, :, :], QS[rb * KA + ku * 4:rb * KA + ku * 4 + 4, 0:128],
+                T.tma_copy(SFs[b, :, :],
+                           QS[rb * KA + ku * 4:rb * KA + ku * 4 + 4, 0:128],
                            eviction_policy=q_policy)
                 T.tma_store_wait(1)
               T.sync_threads(_QUANT_BAR, 32 * NQW)
@@ -285,12 +302,12 @@ def make_quantize_w4a4(M: int,
                 else:
                   store = T.if_then_else(kb < KA, T.if_then_else(row < M, 3, 2), 0)
                 if (_debug & 1) == 0:
-                  T.call_extern("handle", f"svdq_tl_quant_row64<{sm}>",
-                                T.address_of(X_s[s * NH + h, 0, 0]),
-                                T.address_of(RS_s[s, h * 64]), r,
-                                T.address_of(Q[T.min(row, M - 1), T.min(kb, KA - 1) * 32]),
-                                T.address_of(QS[T.min(rb * KA + kb, m_blocks * KA - 1),
-                                                (r % 32) * 4 + r // 32]), store)
+                  T.call_extern(
+                    "handle", f"svdq_tl_quant_row64<{sm}>", T.address_of(X_s[s * NH + h, 0, 0]),
+                    T.address_of(RS_s[s, h * 64]), r,
+                    T.address_of(Q[T.min(row, M - 1), T.min(kb, KA - 1) * 32]),
+                    T.address_of(QS[T.min(rb * KA + kb, m_blocks * KA - 1),
+                                    (r % 32) * 4 + r // 32]), store)
             T.call_extern("handle", "svdq_tl_warp_arrive", T.address_of(quant_done[s]))
         if tiled:
           if (_debug & 2) == 0:
@@ -309,8 +326,8 @@ def make_quantize_w4a4(M: int,
           T.call_extern("handle", f"svdq_tl_lora_finish<{rank}, {RD}>", D_tmem.data, slot * rank,
                         w - c0, c1 - c0 + 1, T.if_then_else(row < M, 1, 0),
                         T.address_of(D[T.min(row, M - 1), 0]),
-                        T.address_of(PART[rb * maxc * BM * rank]), BM * rank,
-                        T.address_of(CNT[rb]), T.address_of(flag[0]), _DRAIN_BAR)
+                        T.address_of(PART[rb * maxc * BM * rank]), BM * rank, T.address_of(CNT[rb]),
+                        T.address_of(flag[0]), _DRAIN_BAR)
           T.tcgen05_before_thread_sync()
           T.mbarrier_arrive(seg_free[slot])
 
@@ -324,8 +341,8 @@ def make_rcp_smooth(K: int):
 
   @T.prim_func
   def rcp_smooth(s_ptr: T.ptr, rs_ptr: T.ptr):
-    Sm = T.make_tensor(s_ptr, (K,), T.bfloat16)
-    RS = T.make_tensor(rs_ptr, (K,), T.float32)
+    Sm = T.make_tensor(s_ptr, (K, ), T.bfloat16)
+    RS = T.make_tensor(rs_ptr, (K, ), T.float32)
     with T.Kernel(ceil_div(K, 256), threads=256) as bx:
       T.import_source(QUANT_HELPERS)
       tx = T.get_thread_binding()
@@ -373,7 +390,8 @@ def quantize_w4a4(M: int,
   pols = {None: "x", "evict_first": "f", "evict_last": "l"}
   name = (f"svdq_tl_quant_fp4_{M}x{K}_r{rank}of{R_pad}{'_sm' if smooth else ''}_s{num_stages}"
           f"_k{stage_k_for(rank, stage_k)}_p{pols[x_policy]}{pols[q_policy]}"
-          f"{f'_w{workers}' if workers else ''}{f'_dbg{_debug}' if _debug else ''}")
+          f"{f'_w{workers}' if workers else ''}"
+          f"{f'_dbg{_debug}' if _debug else ''}")
   return compile_prim(f, name, meta=dict(M=M, K=K, rank=rank, maxc=maxc))
 
 
@@ -381,7 +399,8 @@ def quantize_w4a4(M: int,
 def _scratch_cached(m: int, k: int, rank: int, workers: int, device: str):
   _, _, maxc = unit_partition(m, k, workers)
   m_blocks = ceil_div(m, 128)
-  part = torch.empty(max(m_blocks * maxc * 128 * max(rank, 16), 4), dtype=torch.float32,
+  part = torch.empty(max(m_blocks * maxc * 128 * max(rank, 16), 4),
+                     dtype=torch.float32,
                      device=device)
   cnt = torch.zeros(m_blocks, dtype=torch.int32, device=device)
   return part, cnt

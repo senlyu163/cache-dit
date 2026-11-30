@@ -937,9 +937,14 @@ class SVDQW4A4Linear(nn.Module):
     the GEMM's FP32 TMEM tile. The cache is private runtime data, not part of the state dict.
     """
     from ...kernels._tilelang import svdq as tl_svdq
-    self._tilelang_pack = tl_svdq.prepare_nvfp4_pack_from_native(
-      self.qweight, self.wscales, self.proj_up, self.proj_down, self.bias, self.wcscales,
-      self.smooth_factor, alpha=self.wtscale)
+    self._tilelang_pack = tl_svdq.prepare_nvfp4_pack_from_native(self.qweight,
+                                                                 self.wscales,
+                                                                 self.proj_up,
+                                                                 self.proj_down,
+                                                                 self.bias,
+                                                                 self.wcscales,
+                                                                 self.smooth_factor,
+                                                                 alpha=self.wtscale)
 
   def _get_tilelang_pack(self):
     if self._tilelang_pack is None:
@@ -1026,11 +1031,13 @@ class SVDQW4A4Linear(nn.Module):
       raise RuntimeError("FlashInfer owns the full chain; call forward instead.")
     if self.runtime_kernel == "tilelang":
       from ...kernels._tilelang.svdq import svdq_gemm_w4a4_tilelang
-      direct = output if (output is not None and output.is_contiguous()
-                          and output.dtype == torch.bfloat16
-                          and output.shape == (quantized_x.shape[0],
-                                               self._padded_out_features)) else None
-      result = svdq_gemm_w4a4_tilelang(quantized_x, ascales, lora_act, self._get_tilelang_pack(),
+      direct = output if (
+        output is not None and output.is_contiguous() and output.dtype == torch.bfloat16
+        and output.shape == (quantized_x.shape[0], self._padded_out_features)) else None
+      result = svdq_gemm_w4a4_tilelang(quantized_x,
+                                       ascales,
+                                       lora_act,
+                                       self._get_tilelang_pack(),
                                        out=direct)
       if output is not None and direct is None:
         output.copy_(result)

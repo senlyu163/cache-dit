@@ -119,8 +119,8 @@ def test_quantize_matches_reference(m, k, rank, smooth) -> None:
   rc, rs = ref.quantize_nvfp4_ref(x, sm)
   valid = (rs.float() > 0).repeat_interleave(16, dim=1)
   for _ in range(2):  # the second launch checks that the LoRA-down reduction counters were reset
-    qa, asc, la = _quantize_impl(x, _rcp_smooth(sm), pd.T.contiguous() if rank else None, rank,
-                                 L.rank_pad(rank))
+    qa, asc, la = _quantize_impl(x, _rcp_smooth(sm),
+                                 pd.T.contiguous() if rank else None, rank, L.rank_pad(rank))
     if L.codes_tiled(k):  # qact is a [M, K/2] view of the tiled codes of ceil(M/128)*128 rows
       qa = L.untile_codes(qa.as_strided((L.ceil_div(m, 128) * 128, k // 2), (k // 2, 1)), m)
     codes = L.unpack_nibbles(qa)
@@ -138,8 +138,14 @@ def test_quantize_matches_reference(m, k, rank, smooth) -> None:
 
 _GEMM_CONFIGS = [
   dict(block_N=256, num_stages=4, raster="n", swizzle=2, cta2=True),
-  dict(block_N=256, num_stages=4, raster="m", swizzle=4, cta2=False, cluster=2,
-       a_policy="evict_last", w_policy=None),
+  dict(block_N=256,
+       num_stages=4,
+       raster="m",
+       swizzle=4,
+       cta2=False,
+       cluster=2,
+       a_policy="evict_last",
+       w_policy=None),
   dict(block_N=128, num_stages=6, raster="n", swizzle=1, cta2=False, cluster=1),
 ]
 
@@ -188,8 +194,14 @@ def test_nvfp4_gemm_without_scale_and_bias() -> None:
   lu = (torch.randn(n, rank, generator=g) * 0.5).to(torch.bfloat16).cuda()
   out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
   kern = gemm_w4a4_fp4(m, n, k, 64, rank, False, False)
-  ops = [_codes(ca), L.pack_sf_atoms(sa), _codes(cw), L.pack_sf_atoms(sw),
-         L.pad_rank(la, 64), L.pad_rank(lu, 64)]
+  ops = [
+    _codes(ca),
+    L.pack_sf_atoms(sa),
+    _codes(cw),
+    L.pack_sf_atoms(sw),
+    L.pad_rank(la, 64),
+    L.pad_rank(lu, 64)
+  ]
   kern(*[t.data_ptr() for t in ops], 0, 0, out.data_ptr())
   torch.cuda.synchronize()
   y = ref.dequant_nvfp4(ca, sa) @ ref.dequant_nvfp4(cw, sw).T + la.float() @ lu.float().T
@@ -233,13 +245,13 @@ def _fp32_reference(x, mod):
                                                                 mod.smooth_factor)
   w_deq = ref.dequant_nvfp4(L.unpack_nibbles(q), L.unpack_sf_atoms(ws, n, k // 16))
   ac, asf = ref.quantize_nvfp4_ref(x, sm)
-  y = ref.svdq_gemm_ref(ref.dequant_nvfp4(ac, asf), w_deq, ref.lora_down_ref(x, down), up, b,
-                        wcs, 1.0)
+  y = ref.svdq_gemm_ref(ref.dequant_nvfp4(ac, asf), w_deq, ref.lora_down_ref(x, down), up, b, wcs,
+                        1.0)
   return y[:, :mod.out_features]
 
 
-@pytest.mark.parametrize("k,n,rank,lead", [(1152, 768, 32, (3, 111)), (704, 640, 48, (300,)),
-                                           (1008, 1000, 16, (77,))])
+@pytest.mark.parametrize("k,n,rank,lead", [(1152, 768, 32, (3, 111)), (704, 640, 48, (300, )),
+                                           (1008, 1000, 16, (77, ))])
 def test_svdq_linear_tilelang_runtime(k, n, rank, lead) -> None:
   _require_gpu()
   lin, mod = _quantized_linear(k, n, rank)
@@ -282,7 +294,10 @@ def test_svdq_quantizer_creates_tilelang_runtime() -> None:
     config = QuantizeConfig(
       quant_type="svdq_nvfp4_r32_dq",
       regional_quantize=False,
-      svdq_kwargs={"runtime_kernel": "tilelang", "lora_layout": "row_major"},
+      svdq_kwargs={
+        "runtime_kernel": "tilelang",
+        "lora_layout": "row_major"
+      },
     )
     mod = cache_dit.quantize(lin, config)
     y = mod(x)

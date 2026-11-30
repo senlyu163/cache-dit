@@ -102,12 +102,13 @@ def prepare_nvfp4_pack(qweight: torch.Tensor,
   k = k2 * 2
   rank = 0 if proj_up is None else int(proj_up.shape[1])
   if rank % 16 != 0:
-    raise ValueError(f"TileLang SVDQ kernels need a LoRA rank that is a multiple of 16, got {rank}.")
+    raise ValueError(
+      f"TileLang SVDQ kernels need a LoRA rank that is a multiple of 16, got {rank}.")
   lora_up, scale = (None, None)
   if rank:
     lora_up, scale = L.fold_lora_up(proj_up.to(torch.bfloat16), wcscales, alpha)
   elif wcscales is not None or (alpha not in (None, 1.0)):
-    s = torch.full((n,), 1.0 if alpha is None else float(alpha), device=qweight.device)
+    s = torch.full((n, ), 1.0 if alpha is None else float(alpha), device=qweight.device)
     if wcscales is not None:
       s = s * wcscales.float()
     scale = s.contiguous()
@@ -128,7 +129,13 @@ def prepare_nvfp4_pack(qweight: torch.Tensor,
   )
 
 
-def prepare_nvfp4_pack_from_native(qweight, wscales, proj_up, proj_down, bias, wcscales, smooth,
+def prepare_nvfp4_pack_from_native(qweight,
+                                   wscales,
+                                   proj_up,
+                                   proj_down,
+                                   bias,
+                                   wcscales,
+                                   smooth,
                                    alpha: float | None = 1.0,
                                    lora_scales=None) -> SVDQTileLangPack:
   """Build the TileLang NVFP4 pack from a native (nunchaku-layout) SVDQ checkpoint pack."""
@@ -136,8 +143,7 @@ def prepare_nvfp4_pack_from_native(qweight, wscales, proj_up, proj_down, bias, w
   from ...quantization.svdquant.packing import convert_svdq_nvfp4_pack_to_cute
 
   (q, ws, up, down, b, wcs, sm) = convert_svdq_nvfp4_pack_to_cute(qweight, wscales, proj_up,
-                                                                   proj_down, bias, wcscales,
-                                                                   smooth)
+                                                                  proj_down, bias, wcscales, smooth)
   return prepare_nvfp4_pack(q, ws, up if up.shape[1] else None, down if up.shape[1] else None, b,
                             wcs, sm, alpha, lora_scales)
 
@@ -145,20 +151,42 @@ def prepare_nvfp4_pack_from_native(qweight, wscales, proj_up, proj_down, bias, w
 # ----------------------------------------------------------------------------------------------
 # Raw launchers (shapes from tensors; outputs allocated here)
 # ----------------------------------------------------------------------------------------------
-def _quantize_impl(x: torch.Tensor, rsmooth: torch.Tensor | None, lora_down_t: torch.Tensor | None,
-                   rank: int, rank_pad: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def alloc_quant_outputs(m: int, k: int, rank_pad: int,
+                        device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Output buffers of :func:`svdq_quantize_w4a4_tilelang` for ``x [m, k]``.
+
+  ``qact`` is an opaque ``uint8 [m, k / 2]`` view: with ``k % 256 == 0`` its storage holds the
+  tiled codes of ``ceil(m / 128) * 128`` rows, so it must be passed to the GEMM as is (no copy).
+  """
+
+  if L.codes_tiled(k):
+    # Tiled codes cover whole 128-row blocks; the returned [M, K / 2] view keeps the GEMM ABI.
+    qact = torch.empty(L.ceil_div(m, 128) * 128, k // 2, dtype=torch.uint8, device=device)[:m]
+  else:
+    qact = torch.empty(m, k // 2, dtype=torch.uint8, device=device)
+  ascales = torch.empty(L.sf_atom_bytes(m, k), dtype=torch.uint8, device=device)
+  lora_act = torch.empty(m,
+                         max(rank_pad, 64) if rank_pad else 0,
+                         dtype=torch.bfloat16,
+                         device=device)
+  return qact, ascales, lora_act
+
+
+def _quantize_impl(
+  x: torch.Tensor,
+  rsmooth: torch.Tensor | None,
+  lora_down_t: torch.Tensor | None,
+  rank: int,
+  rank_pad: int,
+  out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   from .svdq_quant import quant_scratch, quantize_w4a4
 
   m, k = x.shape
   x = x.contiguous()
   dev = x.device
-  if L.codes_tiled(k):
-    # Tiled codes cover whole 128-row blocks; the returned [M, K / 2] view keeps the GEMM ABI.
-    qact = torch.empty(L.ceil_div(m, 128) * 128, k // 2, dtype=torch.uint8, device=dev)[:m]
-  else:
-    qact = torch.empty(m, k // 2, dtype=torch.uint8, device=dev)
-  ascales = torch.empty(L.sf_atom_bytes(m, k), dtype=torch.uint8, device=dev)
-  lora_act = torch.empty(m, max(rank_pad, 64) if rank else 0, dtype=torch.bfloat16, device=dev)
+  qact, ascales, lora_act = out if out is not None else alloc_quant_outputs(
+    m, k, rank_pad if rank else 0, dev)
   cfg = quant_config(m, k, rank)
   part, cnt = quant_scratch(m, k, rank, cfg.get("workers"), dev) if rank else (None, None)
   kern = quantize_w4a4(m, k, rank, max(rank_pad, 64), rsmooth is not None, **cfg)
@@ -179,7 +207,8 @@ def _gemm_impl(qact: torch.Tensor, ascales: torch.Tensor, lora_act: torch.Tensor
     out = torch.empty(m, n, dtype=torch.bfloat16, device=qact.device)
   cfg = gemm_config(m, n, k, rank)
   kern = gemm_w4a4_fp4(m, n, k, rank_pad, rank, scale is not None, bias is not None, **cfg)
-  kern(ptr(qact), ptr(ascales), ptr(qweight), ptr(wscales), ptr(lora_act) if rank else 0,
+  kern(ptr(qact), ptr(ascales), ptr(qweight), ptr(wscales),
+       ptr(lora_act) if rank else 0,
        ptr(lora_up) if rank else 0, ptr(scale), ptr(bias), ptr(out))
   return out
 
@@ -202,8 +231,8 @@ def _quantize_cuda(x, rsmooth, lora_down_t, rank, rank_pad):
 
 @torch.library.impl(_LIB, "svdq_gemm_w4a4", "CUDA")
 def _gemm_cuda(qact, ascales, lora_act, qweight, wscales, lora_up, scale, bias, rank, rank_pad):
-  return _gemm_impl(qact, ascales, lora_act, qweight, wscales, lora_up, scale, bias, rank,
-                    rank_pad, None)
+  return _gemm_impl(qact, ascales, lora_act, qweight, wscales, lora_up, scale, bias, rank, rank_pad,
+                    None)
 
 
 @torch.library.register_fake("cache_dit_tilelang::svdq_quantize_w4a4")
@@ -224,8 +253,14 @@ def _gemm_fake(qact, ascales, lora_act, qweight, wscales, lora_up, scale, bias, 
 # Public API
 # ----------------------------------------------------------------------------------------------
 def svdq_quantize_w4a4_tilelang(
-    x: torch.Tensor, pack: SVDQTileLangPack) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  x: torch.Tensor,
+  pack: SVDQTileLangPack,
+  out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """Quantize activations ``x [M, K]`` for :func:`svdq_gemm_w4a4_tilelang` (one pass over ``x``).
+
+  :param out: Optional buffers from :func:`alloc_quant_outputs` (static buffers, e.g. for CUDA
+    graphs); written in place and returned.
 
   :returns: ``(qact, ascales, lora_act)``: ``qact`` is an opaque ``uint8 [M, K/2]`` view of the
     NVFP4 codes (tiled layout over ``ceil(M / 128) * 128`` rows when ``K % 256 == 0``), ``ascales``
@@ -234,6 +269,8 @@ def svdq_quantize_w4a4_tilelang(
 
   if x.dtype != torch.bfloat16:
     x = x.to(torch.bfloat16)
+  if out is not None:
+    return _quantize_impl(x, pack.rsmooth, pack.lora_down_t, pack.rank, pack.rank_pad, out)
   return torch.ops.cache_dit_tilelang.svdq_quantize_w4a4(x, pack.rsmooth, pack.lora_down_t,
                                                          pack.rank, pack.rank_pad)
 
@@ -248,8 +285,7 @@ def svdq_gemm_w4a4_tilelang(qact: torch.Tensor,
   if out is not None:
     return _gemm_impl(qact, ascales, lora_act, pack.qweight, pack.wscales, pack.lora_up, pack.scale,
                       pack.bias, pack.rank, pack.rank_pad, out)
-  return torch.ops.cache_dit_tilelang.svdq_gemm_w4a4(qact, ascales,
-                                                     lora_act if pack.rank else None,
+  return torch.ops.cache_dit_tilelang.svdq_gemm_w4a4(qact, ascales, lora_act if pack.rank else None,
                                                      pack.qweight, pack.wscales, pack.lora_up,
                                                      pack.scale, pack.bias, pack.rank,
                                                      pack.rank_pad)
@@ -267,6 +303,7 @@ def svdq_linear_w4a4_tilelang(x: torch.Tensor, pack: SVDQTileLangPack) -> torch.
 
 __all__ = [
   "SVDQTileLangPack",
+  "alloc_quant_outputs",
   "prepare_nvfp4_pack",
   "prepare_nvfp4_pack_from_native",
   "svdq_quantize_w4a4_tilelang",

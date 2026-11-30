@@ -1,10 +1,9 @@
-"""Demo: SVDQuant W4A4 (NVFP4 / INT4) with the TileLang tcgen05 kernels on Jetson Thor.
+"""Demo: SVDQuant W4A4 NVFP4 with the TileLang tcgen05 kernels on Jetson Thor.
 
 1. Post-training-quantize a BF16 ``nn.Linear`` with cache-dit's SVDQ quantizer (smoothing + low-rank
-   branch + 4-bit residual).
+   branch + NVFP4 residual).
 2. Run it through ``SVDQW4A4Linear(runtime_kernel="tilelang")`` -- the module API used by
-   cache-dit pipelines (``QuantizeConfig(svdq_kwargs={"runtime_kernel": "tilelang"})`` /
-   ``--svdq-runtime tilelang``).
+   cache-dit pipelines (``QuantizeConfig(svdq_kwargs={"runtime_kernel": "tilelang"})``).
 3. Use the kernel-level API directly (weight pack, activation producer, fused GEMM) and capture
    it in a CUDA graph.
 
@@ -51,7 +50,7 @@ def main() -> None:
 
   from cache_dit.kernels._tilelang import is_tilelang_available
   from cache_dit.kernels._tilelang import svdq as tl_svdq
-  from cache_dit.quantization.svdquant import SVDQW4A4Linear, quantize_linear_svdq_w4a4
+  from cache_dit.quantization.svdquant import SVDQW4A4Linear, _quantize_svdq_w4a4_layer
 
   assert is_tilelang_available(), "needs tilelang and an SM100-family GPU (e.g. Jetson Thor)"
   dev = "cuda"
@@ -66,57 +65,56 @@ def main() -> None:
         f"rank {args.rank}")
   print(f"  BF16 F.linear                         : {t_bf16:8.1f} us")
 
-  for precision in ("nvfp4", "int4"):
-    # ---- 1. PTQ (offline, once) ------------------------------------------------------------
-    t0 = time.time()
-    state = quantize_linear_svdq_w4a4(lin,
-                                      calib,
-                                      rank=args.rank,
-                                      precision=precision,
-                                      torch_dtype=torch.bfloat16,
-                                      device=dev,
-                                      return_state_dict=True)
-    # ---- 2. module API ---------------------------------------------------------------------
-    layer = SVDQW4A4Linear(args.dim,
-                           args.out_dim,
-                           rank=args.rank,
-                           bias=True,
-                           precision=precision,
-                           runtime_kernel="tilelang",
-                           torch_dtype=torch.bfloat16,
-                           device=dev)
-    layer.load_state_dict(state)  # builds the TileLang weight pack once
-    with torch.no_grad():
-      y = layer(x)  # first call JIT-compiles the kernels (TileLang disk cache afterwards)
-    t_mod = timed(lambda: layer(x))
-    print(f"  SVDQ {precision:5s} TileLang (module)        : {t_mod:8.1f} us   "
-          f"rel_l2 vs BF16 = {rel_l2(y, y_bf16):.4f}   (PTQ+compile {time.time() - t0:.1f}s)")
+  # ---- 1. PTQ (offline, once) --------------------------------------------------------------
+  t0 = time.time()
+  state = _quantize_svdq_w4a4_layer(lin,
+                                    calib,
+                                    rank=args.rank,
+                                    precision="nvfp4",
+                                    torch_dtype=torch.bfloat16,
+                                    device=dev,
+                                    return_state_dict=True)
+  # ---- 2. module API -----------------------------------------------------------------------
+  layer = SVDQW4A4Linear(args.dim,
+                         args.out_dim,
+                         rank=args.rank,
+                         bias=True,
+                         precision="nvfp4",
+                         runtime_kernel="tilelang",
+                         torch_dtype=torch.bfloat16,
+                         device=dev)
+  layer.load_state_dict(state)  # builds the TileLang weight pack once
+  with torch.no_grad():
+    y = layer(x)  # first call JIT-compiles the kernels (TileLang disk cache afterwards)
+  t_mod = timed(lambda: layer(x))
+  print(f"  SVDQ NVFP4 TileLang (module)          : {t_mod:8.1f} us   "
+        f"rel_l2 vs BF16 = {rel_l2(y, y_bf16):.4f}   (PTQ+compile {time.time() - t0:.1f}s)")
 
-    # ---- 3. kernel-level API ---------------------------------------------------------------
-    pack = layer._get_tilelang_pack()  # == tl_svdq.prepare_*_pack_from_native(...)
-    qact, ascales, lora_act = tl_svdq.svdq_quantize_w4a4_tilelang(x, pack)
-    out = tl_svdq.svdq_gemm_w4a4_tilelang(qact, ascales, lora_act, pack)
-    assert torch.equal(out, y)
-    t_q = timed(lambda: tl_svdq.svdq_quantize_w4a4_tilelang(x, pack))
-    t_g = timed(lambda: tl_svdq.svdq_gemm_w4a4_tilelang(qact, ascales, lora_act, pack))
-    print(f"      quantize (smooth + 4-bit + LoRA-down): {t_q:8.1f} us")
-    print(f"      fused GEMM (W4A4 + LoRA-up + bias)   : {t_g:8.1f} us  "
-          f"({2 * args.tokens * args.dim * args.out_dim / t_g / 1e6:.0f} TFLOPS)")
+  # ---- 3. kernel-level API -----------------------------------------------------------------
+  pack = layer._get_tilelang_pack()  # == tl_svdq.prepare_nvfp4_pack_from_native(...)
+  qact, ascales, lora_act = tl_svdq.svdq_quantize_w4a4_tilelang(x, pack)
+  out = tl_svdq.svdq_gemm_w4a4_tilelang(qact, ascales, lora_act, pack)
+  assert torch.equal(out, y)
+  t_q = timed(lambda: tl_svdq.svdq_quantize_w4a4_tilelang(x, pack))
+  t_g = timed(lambda: tl_svdq.svdq_gemm_w4a4_tilelang(qact, ascales, lora_act, pack))
+  print(f"      quantize (smooth + NVFP4 + LoRA-down): {t_q:8.1f} us")
+  print(f"      fused GEMM (W4A4 + LoRA-up + bias)   : {t_g:8.1f} us  "
+        f"({2 * args.tokens * args.dim * args.out_dim / t_g / 1e6:.0f} TFLOPS)")
 
-    # CUDA graph capture of the whole layer (kernels launch on the current stream).
-    static_x = x.clone()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-      layer(static_x)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-      static_y = layer(static_x)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(static_y, y)
-    print(f"      CUDA graph replay                    : {timed(graph.replay):8.1f} us")
+  # CUDA graph capture of the whole layer (kernels launch on the current stream).
+  static_x = x.clone()
+  stream = torch.cuda.Stream()
+  stream.wait_stream(torch.cuda.current_stream())
+  with torch.cuda.stream(stream):
+    layer(static_x)
+  torch.cuda.current_stream().wait_stream(stream)
+  graph = torch.cuda.CUDAGraph()
+  with torch.cuda.graph(graph):
+    static_y = layer(static_x)
+  graph.replay()
+  torch.cuda.synchronize()
+  assert torch.equal(static_y, y)
+  print(f"      CUDA graph replay                    : {timed(graph.replay):8.1f} us")
 
 
 if __name__ == "__main__":

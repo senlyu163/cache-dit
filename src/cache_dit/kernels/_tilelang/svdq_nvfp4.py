@@ -374,8 +374,8 @@ def make_gemm_w4a4_fp4(M: int,
     Wsf = T.make_tensor(wsf_ptr, ((N // 128) * KA, 128), u32)
     LA = T.make_tensor(la_ptr, (M, LRB), u8)
     LU = T.make_tensor(lu_ptr, (N, LRB), u8)
-    Sc = T.make_tensor(scale_ptr, (N,), f32)
-    Bias = T.make_tensor(bias_ptr, (N,), bf16)
+    Sc = T.make_tensor(scale_ptr, (N, ), f32)
+    Bias = T.make_tensor(bias_ptr, (N, ), bf16)
     C = T.make_tensor(c_ptr, (M, N), bf16)
 
     with kernel_ctx() as block_id:
@@ -394,7 +394,7 @@ def make_gemm_w4a4_fp4(M: int,
         tmem_full = T.alloc_cluster_barrier([1, 1])
         ovl_free = T.alloc_cluster_barrier([2 * 128 * NEPI])
         acc_free = T.alloc_cluster_barrier([2 * 128 * NEPI] * 2)
-        wflag = T.alloc_shared((1,), i32)
+        wflag = T.alloc_shared((1, ), i32)
         wbar = T.alloc_barrier([1])
         Aw = T.make_tensor_from_addr(T.address_of(A_s[0, 0, 0]), (BM, 16),
                                      bf16,
@@ -425,8 +425,13 @@ def make_gemm_w4a4_fp4(M: int,
             # Never executed (wflag is never written): a TileLang-native cta_group::2 MMA
             # makes the kernel allocate its TMEM with tcgen05.alloc.cta_group::2.
             if wflag[0] == _WITNESS:
-              T.tcgen05_gemm(Aw, Bw, C_tmem[:, 0:BN], transpose_B=True, mbar=wbar,
-                             clear_accum=True, use_2cta=True)
+              T.tcgen05_gemm(Aw,
+                             Bw,
+                             C_tmem[:, 0:BN],
+                             transpose_B=True,
+                             mbar=wbar,
+                             clear_accum=True,
+                             use_2cta=True)
             mma_issuer(A_s, W_s, SFA_s, SFW_s, C_tmem, loaded, consumed, tmem_full, ovl_free,
                        acc_free, wid)
         else:

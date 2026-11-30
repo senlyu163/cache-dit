@@ -183,7 +183,7 @@ def fold_lora_up(proj_up: torch.Tensor,
   a = 1.0 if alpha is None else float(alpha)
   if wcscales is None and a == 1.0:
     return pad_rank(proj_up, rank_pad(proj_up.shape[1])), None
-  s = torch.full((n,), a, dtype=torch.float32, device=proj_up.device)
+  s = torch.full((n, ), a, dtype=torch.float32, device=proj_up.device)
   if wcscales is not None:
     s = s * wcscales.float()
   s = torch.where(s.abs() < eps, torch.full_like(s, eps), s)

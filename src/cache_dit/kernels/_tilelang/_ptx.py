@@ -201,16 +201,6 @@ __device__ __forceinline__ void svdq_tl_f16_stage_2cta(const uint32_t* tmem, int
   }
 }
 
-// tcgen05.commit.cta_group::2 arriving on the mbarrier at the same offset in both CTAs.
-__device__ __forceinline__ void svdq_tl_commit_2cta(void* bar) {
-  const unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(bar));
-  if (cute::elect_one_sync()) {
-    asm volatile(
-        "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%0], %1;"
-        :: "r"(addr), "h"((unsigned short)3) : "memory");
-  }
-}
-
 // tcgen05.ld.32x32b.x32: 32 consecutive FP32 accumulator columns of this thread's TMEM lane.
 __device__ __forceinline__ void svdq_tl_tmem_ld32(uint32_t taddr, uint32_t* r) {
   asm volatile(
