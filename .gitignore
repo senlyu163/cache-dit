@@ -171,6 +171,8 @@ init_env.sh
 *.err
 *.tsv
 *.json
+# Shipped kernel tuning tables (see MANIFEST.in).
+!src/cache_dit/kernels/_tilelang/configs/*.json
 *.npy
 *.npz
 *.ckpt
