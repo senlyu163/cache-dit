@@ -1,6 +1,6 @@
 # SVDQuant W4A4 NVFP4 的 TileLang 实现（Jetson Thor）
 
-本文记录在 Jetson Thor T5000 上用 TileLang 实现 SVDQuant W4A4 NVFP4 算子的工作：动机、硬件测量、设计思路、具体实现，以及与本项目手写 CuTe / CUTLASS 算子的对比结果。代码位于 `src/cache_dit/kernels/_tilelang/`，基准与调优工具位于 `bench/kernels/tilelang/`、`tools/tilelang/`。
+本文记录在 Jetson Thor T5000 上用 TileLang 实现 SVDQuant W4A4 NVFP4 算子的工作：动机、硬件测量、设计思路、具体实现、与本项目手写 CuTe / CUTLASS 算子的对比结果，以及 TileLang CUDA 后端与 CuTeDSL 后端的对比。代码位于 `src/cache_dit/kernels/_tilelang/`，基准与调优工具位于 `bench/kernels/tilelang/`、`tools/tilelang/`。
 
 ## 1. 背景与目标
 
@@ -184,7 +184,45 @@ out  = bf16( alpha * wcscales[n] * (A_q @ W_q^T) + D @ L1^T + bias[n] )
 
 所有形状上，TileLang 输出与 FP32 参考（按 native / CuTe 约定逐步计算的 SVDQ 结果）的相对 L2 误差为 2.62e-3–2.68e-3，余弦相似度 0.999997，与 CUTLASS SVDQ 组合完全同级（2.62e-3–2.68e-3），二者之间的差为 1.1e-3–1.2e-3，都只是 BF16 输出舍入。与未量化的 BF16 层相比，余弦相似度为 0.9898–0.9900，即 NVFP4 W4A4 本身的量化误差。量化器的 scale 与参考逐位相同，码只有不到 0.02% 落在舍入边界上（`rcp.approx` 与 IEEE 除法的差别），LoRA-down 的相对误差约 1e-4。
 
-## 6. 使用与复现
+## 6. TileLang CUDA 后端与 CuTeDSL 后端对比
+
+TileLang 0.1.15 除了 CUDA 后端（生成 CUDA C++，nvcc 编译）还有 CuTeDSL 后端（生成 CuTe DSL Python，经 MLIR / NVVM 编译）。两者共用同一条 TileLang lowering 流水线，所以同一个 TileLang 程序在两个后端得到的是同一份 TIR，差别只在最后的代码生成和运行时库。本节用第 3 节的两个内核比较两个后端。
+
+### 6.1 方法
+
+- **同一份程序**：两个后端编译完全相同的 `make_quantize_w4a4` / `make_gemm_w4a4_fp4`（Thor 调优配置）。
+- **内联 helper**：CuTeDSL 后端不处理 `T.import_source` 的 C++ 代码，`T.call_extern("handle", "svdq_tl_...")` 在生成的 Python 模块里变成同名函数调用。`src/cache_dit/kernels/_tilelang/_cutedsl.py` 逐个重写了 `_ptx.py` 里的 helper：发出与 C++ 版相同的 PTX 指令（相同的舍入模式和访存宽度），编译后注入生成的模块。
+- **依赖**：TileLang 的 CuTeDSL 后端要求 `nvidia-cutlass-dsl >= 4.7`，项目环境里是 4.5.1。测试时把 4.8.1 装到独立目录（`pip install --no-deps --target .tmp/cutedsl48 ...`），通过 `PYTHONPATH` 使用，没有改动原环境。
+- **在 Thor 上跑通 CuTeDSL 后端需要的修正**（`_cutedsl.apply_thor_compat`，只在进程内生效）：
+  1. TileLang 的 CuTeDSL TMA 封装只接受 `sm_110`，而 Thor 的内核按 `sm_110a`（tcgen05 需要的架构专用目标）编译，所有 TMA 操作都报 `invalid arch`。修正：接受 `sm_110a`。
+  2. `T.make_tensor_from_addr` 的缓冲区在生成代码里被绑定为指针，却按 `.iterator` 访问（GEMM 的 TMEM 分配 witness 会触发 `AttributeError`）。修正：给指针补一个返回自身的 `.iterator`。
+  3. 对端 CTA 的 mbarrier arrive：CuTe DSL 原语默认生成 `mbarrier.arrive.release.cluster.shared::cluster`，SASS 里每次 arrive 前都有 `MEMBAR.ALL.GPU`。2-CTA GEMM 的生产者每个 K stage arrive 一次，epilogue 在写完输出后 arrive 一次，所以 GEMM 慢 16–31%（4096x3072x3072：283.5 us 对 216.0 us；4096x12288x3072：959.9 us 对 825.3 us）。TileLang 的 CUDA 后端和 CUTLASS 的 `ClusterBarrier::arrive(cta_id)` 都用 `mbarrier.arrive.shared::cluster`（CTA 范围的 release），修正为同样的指令后 GEMM 与 CUDA 后端持平。TileLang 自带的 2-CTA tcgen05 BF16 GEMM 示例也是如此：修正前 1304 us 对 871 us，修正后 863 us 对 861 us（4096x3072x3072）。
+  4. 启动方式：CUDA 后端对每个内核都设置 `programmaticStreamSerializationAllowed`，CuTeDSL 后端只对 cluster 内核和调用了 `T.pdl_sync` 的内核设置。为了只比较代码生成，CuTeDSL 侧也统一设置（`compile_prim_cutedsl(pdl_launch=True)`）。这一项对量化器的影响为 2–4 个百分点。
+- **正确性**：所有测试形状上两个后端的输出逐位相同（码、scale、LoRA-down、GEMM 输出），包括 M 不是 128 倍数（77、300、1000）、非分块的 K（704、3136）、rank 0/16/32/48/64/128 和 3 种 GEMM 配置。`tests/kernels/test_svdquant_tilelang_cutedsl.py` 有 20 个用例（CuTeDSL 不可用时跳过）。
+- **计时**：`bench/kernels/tilelang/bench_tilelang_backends.py`，与 5.1 节相同的方法（4 个独立层轮流执行、每行一张 CUDA graph、多行轮流重放），下表为 3 次运行的平均值。
+
+### 6.2 结果（单位 us，rank 32）
+
+| 形状 (MxNxK) | 量化 CUDA | 量化 CuTeDSL | GEMM CUDA | GEMM CuTeDSL | 线性层 CUDA | 线性层 CuTeDSL | 线性层 CuTeDSL / CUDA（3 次范围） |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024x3072x3072 | 38.5 | 41.2 | 72.2 | 69.5 | 111.9 | 114.3 | 1.021（1.006–1.037） |
+| 4096x3072x3072 | 205.5 | 210.0 | 215.2 | 212.2 | 348.2 | 353.0 | 1.014（1.009–1.018） |
+| 4096x9216x3072 | 203.9 | 211.8 | 639.3 | 635.1 | 725.9 | 711.7 | 0.980（0.959–0.999） |
+| 4096x12288x3072 | 202.5 | 210.0 | 830.4 | 828.0 | 914.6 | 908.2 | 0.993（0.972–1.013） |
+| 4096x3072x12288 | 803.9 | 818.7 | 737.9 | 755.0 | 1275.5 | 1269.7 | 0.995（0.986–1.002） |
+| 4608x3072x3072 | 231.2 | 234.9 | 237.0 | 233.1 | 386.5 | 390.6 | 1.011（1.007–1.013） |
+
+- **完整线性层**（量化 + GEMM）在两个后端之间的差别在 ±2.1% 以内，3 个形状上 CUDA 略快，3 个形状上 CuTeDSL 略快，其中两个的范围跨过 1.0，与运行之间的波动（1–4%）同一量级。
+- **单独的 GEMM**：K = 3072 的形状上 CuTeDSL 快 0.3–3.7%，K = 12288 时慢 2.3%。
+- **单独的量化器**：CuTeDSL 在所有形状上慢 1.6–7%。M = 2048 时差距最大（rank 32 约 8%）：ncu 下 CuTeDSL 版的内核时间长 5–7%，每线程 101 个寄存器（CUDA 版 126 个），指令少 7%，但 barrier 等待更多。
+- **按内核混用**（CUDA 量化器 + CuTeDSL GEMM）的线性层为 CUDA 的 0.990–1.019 倍，没有收益：GEMM 单独测量时的优势在紧跟量化器运行时消失了。
+- **冷编译时间**（量化器 + GEMM，不用缓存）：CUDA 15–16.5 s，CuTeDSL 约 10 s。
+
+### 6.3 结论
+
+在 Thor 上，这两个内核用两个后端得到逐位相同的结果，端到端性能相同（±2%），没有哪个后端或组合稳定更快。因此默认保持 CUDA 后端：它不需要额外依赖（项目环境的 cutlass-dsl 版本低于 CuTeDSL 后端的要求），不需要进程内修正，helper 也保持为普通 C++。CuTeDSL 后端可以作为备选（冷编译快约 1.5 倍），但在 Thor 上必须带上 6.1 节的修正，其中对端 arrive 的修正决定了 2-CTA GEMM 是否慢 16–31%。
+
+## 7. 使用与复现
 
 ```python
 from cache_dit import QuantizeConfig
@@ -201,6 +239,11 @@ PYTHONPATH=src python bench/kernels/tilelang/bench_svdq_tilelang_thor.py --json 
 mkdir -p /tmp/cache-dit-old && git archive 6a562550 src | tar -x -C /tmp/cache-dit-old
 python bench/kernels/tilelang/bench_tilelang_versions.py --src /tmp/cache-dit-old/src --tag old --shape 4096x3072x3072
 python bench/kernels/tilelang/bench_tilelang_versions.py --src src --tag new --shape 4096x3072x3072
+# CUDA 后端与 CuTeDSL 后端对比（第 6 节；cutlass-dsl >= 4.7 装在 .tmp/cutedsl48）
+PYTHONPATH=.tmp/cutedsl48/nvidia_cutlass_dsl/dsl_packages:.tmp/cutedsl48:src \
+    python bench/kernels/tilelang/bench_tilelang_backends.py --json .tmp/backends.json
+PYTHONPATH=.tmp/cutedsl48/nvidia_cutlass_dsl/dsl_packages:.tmp/cutedsl48:src \
+    python -m pytest -q tests/kernels/test_svdquant_tilelang_cutedsl.py
 # 重新调优（写 configs/thor_sm110.json）
 PYTHONPATH=src python tools/tilelang/autotune_svdq_thor.py --shape 4096x3072x3072 --rank 32
 # 演示
@@ -209,7 +252,7 @@ PYTHONPATH=src python examples/svdq_tilelang/demo_w4a4_linear.py
 
 首次调用会 JIT 编译内核（每个形状 / 配置约 10–20 秒），之后命中 TileLang 磁盘缓存（`~/.tilelang/cache`）。
 
-## 7. 限制与后续工作
+## 8. 限制与后续工作
 
 - 只支持 BF16、`rank % 16 == 0`、`N % 128 == 0`、`K % 64 == 0`；不支持 `fused_mlp` 与 GLU 门控融合。
 - **MLP 融合**的潜力最大：fc1 的 epilogue 直接输出 fc2 的 NVFP4 码、scale 与 LoRA-down 部分和，可以省掉 100 MB 的 BF16 中间结果写读（4096x12288 时），按第 2 节的带宽估算 MLP 可快约 2 倍。
