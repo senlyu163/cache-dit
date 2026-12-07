@@ -40,8 +40,36 @@ class TLKernel:
 
   def __call__(self, *args, stream: int | None = None) -> None:
     if stream is None:
-      stream = torch.cuda.current_stream().cuda_stream
+      # The raw-handle query costs ~0.1 us; ``torch.cuda.current_stream()`` builds a Python
+      # stream object (~3.7 us on Thor), which was a large part of an eager launch.
+      stream = torch._C._cuda_getCurrentRawStream(torch.cuda.current_device())
     self.kernel(*args, stream=int(stream), skip_tensor_validation=True)
+
+  def launcher(self):
+    """Low-overhead launch function ``f(*int_pointers)`` on the current stream.
+
+    Calls the compiled library entry point directly (about 3 us per launch on Thor instead of
+    about 9 us through the generic call path). Only for kernels whose parameters are all raw
+    pointers, which holds for every SVDQ kernel; no argument validation is done.
+    """
+
+    import ctypes
+
+    lib = self.kernel.adapter.lib
+    nargs = len(self.kernel.adapter.prim_func.params)
+    fn = ctypes.CFUNCTYPE(ctypes.c_int,
+                          *([ctypes.c_void_p] * (nargs + 1)))(ctypes.cast(lib.call,
+                                                                           ctypes.c_void_p).value)
+    raw_stream = torch._C._cuda_getCurrentRawStream
+    current_device = torch.cuda.current_device
+    name = self.name
+
+    def launch(*ptrs: int) -> None:
+      if fn(*ptrs, raw_stream(current_device())) != 0:
+        raise RuntimeError(f"{name}: {lib.get_last_error().decode()}")
+
+    launch.nargs = nargs
+    return launch
 
   @property
   def source(self) -> str:

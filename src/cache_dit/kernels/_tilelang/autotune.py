@@ -217,8 +217,14 @@ def quant_candidates(m: int, k: int, rank: int, quick: bool = False) -> list[dic
     for x_pol, q_pol in pols:
       out.append({"num_stages": st, "stage_k": sk, "x_policy": x_pol, "q_policy": q_pol})
   if units < 8 * num_sms():  # few units per CTA: fewer, longer ranges can win
-    for w in (16, 12, 10):
-      if w < num_sms():
+    ws = [16, 12, 10]
+    if units < 2 * num_sms():
+      # Small M (a few row blocks): the cross-CTA LoRA-down reduction (partials through global
+      # memory + a counter) can cost more than it saves, down to one CTA per row block.
+      m_blocks = -(-m // 128)
+      ws += [m_blocks, 2 * m_blocks, 4 * m_blocks, 8, 6, 4, 3, 2]
+    for w in dict.fromkeys(ws):
+      if 0 < w < num_sms():
         out.append(dict(default, workers=w))
   # stage_k is capped by shared memory for large ranks: drop configs that build the same kernel
   seen, uniq = set(), []

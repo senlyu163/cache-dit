@@ -466,57 +466,71 @@ __device__ __forceinline__ void svdq_tl_lora_finish(const uint32_t* tmem, int co
                                                     int row_valid, void* d_row, float* part_base,
                                                     int part_stride, int* counter, int* flag,
                                                     int bar_id) {
+  // The accumulator stays in TMEM and is walked in 16-column chunks (an `acc[RANK]` register array
+  // spilled to local memory for RANK = 128 and made the drain the slowest part of the producer).
   const int t = threadIdx.x & 127;
-  float acc[RANK];
-#pragma unroll
-  for (int c = 0; c < RANK; c += 16) svdq_tl_tmem_ld16((*tmem) + col + c, acc + c);
-  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+  const uint32_t taddr = (*tmem) + col;
+  uint32_t* d = static_cast<uint32_t*>(d_row);
+  float* mine = part_base + (size_t)j * part_stride + (size_t)t * RANK;
   if (n > 1) {
-    float4* mine = reinterpret_cast<float4*>(part_base + (size_t)j * part_stride + (size_t)t * RANK);
 #pragma unroll
-    for (int c = 0; c < RANK; c += 4) mine[c / 4] = make_float4(acc[c], acc[c + 1], acc[c + 2], acc[c + 3]);
+    for (int c = 0; c < RANK; c += 16) {
+      float acc[16];
+      svdq_tl_tmem_ld16(taddr + c, acc);
+      asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+#pragma unroll
+      for (int i = 0; i < 16; i += 4)
+        *reinterpret_cast<float4*>(mine + c + i) = make_float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
+    }
     __threadfence();
     asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
     if (t == 0) *flag = (atomicAdd(counter, 1) == n - 1) ? 1 : 0;
     asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
     if (*flag == 0) return;
     __threadfence();
-    float sum[RANK];
+  }
 #pragma unroll
-    for (int c = 0; c < RANK; ++c) sum[c] = 0.f;
-    for (int jj = 0; jj < n; ++jj) {
-      if (jj == j) {
+  for (int c = 0; c < RD; c += 32) {  // 32 columns per step: more independent loads in flight
+    float sum[32];
 #pragma unroll
-        for (int c = 0; c < RANK; ++c) sum[c] += acc[c];
-      } else {
-        const float4* p = reinterpret_cast<const float4*>(part_base + (size_t)jj * part_stride + (size_t)t * RANK);
+    for (int i = 0; i < 32; ++i) sum[i] = 0.f;
+    if (c < RANK) {
+      if (n > 1) {
+#pragma unroll 2
+        for (int jj = 0; jj < n; ++jj) {  // fixed slot order keeps the result deterministic
+          const float4* p = reinterpret_cast<const float4*>(part_base + (size_t)jj * part_stride +
+                                                            (size_t)t * RANK + c);
+          float4 v[8];
 #pragma unroll
-        for (int c = 0; c < RANK; c += 4) {
-          const float4 v = __ldcg(p + c / 4);
-          sum[c] += v.x; sum[c + 1] += v.y; sum[c + 2] += v.z; sum[c + 3] += v.w;
+          for (int i = 0; i < 8; ++i) {
+            if (c + 4 * i < RANK) v[i] = __ldcg(p + i);
+            else v[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+          }
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            sum[4 * i] += v[i].x; sum[4 * i + 1] += v[i].y; sum[4 * i + 2] += v[i].z; sum[4 * i + 3] += v[i].w;
+          }
         }
+      } else {
+        svdq_tl_tmem_ld16(taddr + c, sum);
+        if (c + 16 < RANK) svdq_tl_tmem_ld16(taddr + c + 16, sum + 16);
+        asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
       }
     }
+    if (row_valid) {
 #pragma unroll
-    for (int c = 0; c < RANK; ++c) acc[c] = sum[c];
-    if (t == 0) *counter = 0;
-  }
-  if (row_valid) {
-    uint32_t* d = static_cast<uint32_t*>(d_row);
+      for (int i = 0; i < 32; i += 8) {
+        uint32_t w[4];
 #pragma unroll
-    for (int c = 0; c < RD; c += 8) {
-      uint32_t w[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int cc = c + 2 * i;
-        const float x = cc < RANK ? acc[cc < RANK ? cc : 0] : 0.f;
-        const float y = cc + 1 < RANK ? acc[cc + 1 < RANK ? cc + 1 : 0] : 0.f;
-        __nv_bfloat162 h = __floats2bfloat162_rn(x, y);
-        w[i] = *reinterpret_cast<uint32_t*>(&h);
+        for (int q = 0; q < 4; ++q) {
+          __nv_bfloat162 h = __floats2bfloat162_rn(sum[i + 2 * q], sum[i + 2 * q + 1]);
+          w[q] = *reinterpret_cast<uint32_t*>(&h);
+        }
+        *reinterpret_cast<uint4*>(d + (c + i) / 2) = make_uint4(w[0], w[1], w[2], w[3]);
       }
-      *reinterpret_cast<uint4*>(d + c / 2) = make_uint4(w[0], w[1], w[2], w[3]);
     }
   }
+  if (n > 1 && t == 0) *counter = 0;
 }
 #endif
 """

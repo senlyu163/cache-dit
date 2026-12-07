@@ -34,6 +34,14 @@ TMEM (512 columns): BN = 256 uses two *overlapping* accumulator slots ``[0, 256)
 columns of a slot first and then releases the MMA warp, so the next tile's MMAs run while the
 remaining 192 columns are converted and stored (CUTLASS's overlapping-accumulator schedule).
 BN = 128 double-buffers ``[0, 128)`` / ``[128, 256)``.
+
+The overlap release (``ovl_free``) is double-buffered by tile parity. Every epilogue thread arrives
+once per tile, but a warpgroup (or, for cta2, the peer CTA) that runs ahead can already arrive for
+tile ``it + 1`` while another one still owes its arrival for tile ``it``; on a single mbarrier that
+early arrival completes tile ``it``'s phase, the MMA warp overwrites TMEM columns that are still
+being drained, and whole 64-column sub-tiles of the output come out wrong at random (seen at
+M = 19700 with cta2). With one barrier per tile parity, an arrival for ``it + 2`` (the next user
+of the same barrier) needs the MMA of ``it + 1``, which waits for tile ``it``'s phase to complete.
 """
 
 from __future__ import annotations
@@ -274,9 +282,10 @@ def make_gemm_w4a4_fp4(M: int,
       if overlap:
         # Tile `it` may overwrite the 64 columns it shares with tile it - 1 once every epilogue
         # warpgroup (of both CTAs for cta2) drained its first sub-tile of it - 1, which implies
-        # tile it - 2 -- the previous owner of this slot -- is fully drained.
+        # tile it - 2 -- the previous owner of this slot -- is fully drained. The release of tile
+        # it - 1 is counted on barrier (it - 1) % 2 (see the module docstring).
         if it > 0:
-          T.mbarrier_wait_parity(ovl_free[0], (it - 1) & 1)
+          T.mbarrier_wait_parity(ovl_free[(it - 1) % 2], ((it - 1) // 2) & 1)
       else:
         T.mbarrier_wait_parity(acc_free[slot], ((it // 2) & 1) ^ 1)
       T.tcgen05_after_thread_sync()
@@ -303,11 +312,11 @@ def make_gemm_w4a4_fp4(M: int,
       sched.next_tile()
 
   @T.macro
-  def arrive_ovl(ovl_free):
+  def arrive_ovl(ovl_free, b):
     if cta2:
-      T.mbarrier_arrive(ovl_free[0], 0)  # the leader's MMA warp waits for both CTAs
+      T.mbarrier_arrive(ovl_free[b], 0)  # the leader's MMA warp waits for both CTAs
     else:
-      T.mbarrier_arrive(ovl_free[0])
+      T.mbarrier_arrive(ovl_free[b])
 
   @T.macro
   def epilogue_role(C, Sc, Bias, C_tmem, Sv, Bv, tmem_full, ovl_free, acc_free, wid, crank, g):
@@ -337,7 +346,7 @@ def make_gemm_w4a4_fp4(M: int,
       owner = (slot == 0) if g == 1 else (slot == 1)
       if overlap:
         if not owner:
-          arrive_ovl(ovl_free)
+          arrive_ovl(ovl_free, slot)
       T.mbarrier_wait_parity(tmem_full[slot], (it // 2) & 1)
       T.tcgen05_after_thread_sync()
       first = T.if_then_else(slot == 0, g, 0) if overlap else 0
@@ -355,7 +364,7 @@ def make_gemm_w4a4_fp4(M: int,
           if jj == 0:
             if owner:
               T.tcgen05_before_thread_sync()
-              arrive_ovl(ovl_free)
+              arrive_ovl(ovl_free, slot)
       if not overlap:
         T.tcgen05_before_thread_sync()
         T.mbarrier_arrive(acc_free[slot])
@@ -392,7 +401,7 @@ def make_gemm_w4a4_fp4(M: int,
         loaded = T.alloc_cluster_barrier([64] * S)  # 2 producer warps (+ the pair's TMA bytes)
         consumed = T.alloc_cluster_barrier([1] * S)
         tmem_full = T.alloc_cluster_barrier([1, 1])
-        ovl_free = T.alloc_cluster_barrier([2 * 128 * NEPI])
+        ovl_free = T.alloc_cluster_barrier([2 * 128 * NEPI] * 2)  # one per tile parity
         acc_free = T.alloc_cluster_barrier([2 * 128 * NEPI] * 2)
         wflag = T.alloc_shared((1, ), i32)
         wbar = T.alloc_barrier([1])
@@ -409,7 +418,7 @@ def make_gemm_w4a4_fp4(M: int,
         else:
           consumed = T.alloc_barrier([1] * S)
         tmem_full = T.alloc_barrier([1, 1])
-        ovl_free = T.alloc_barrier([128 * NEPI])
+        ovl_free = T.alloc_barrier([128 * NEPI] * 2)  # one per tile parity
         acc_free = T.alloc_barrier([128 * NEPI] * 2)
 
       tx = T.get_thread_binding()
